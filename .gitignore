@@ -35,3 +35,7 @@ sentinel-ln
 sentinel-gradcheck
 *.bin.tmp
 train.log
+
+# CVE training text built from the corpus (private data)
+cve-train.txt
+cvechunk-*.txt
