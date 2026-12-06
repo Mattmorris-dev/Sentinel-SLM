@@ -824,7 +824,11 @@ static void gradcheck(void) {
 /* ------------------------------------------------------------------ */
 /*  Generate text by sampling the model character by character.        */
 /* ------------------------------------------------------------------ */
-static void sample(int seed, int n) {
+/* Run the model for n steps. With force == NULL it samples and prints
+ * (generation); otherwise it reads force[0..n] as the input text and
+ * returns the mean cross-entropy (nats/char) of predicting force[1..n]. */
+static double rnn_run(int seed, int n, const unsigned char *force) {
+    double nll = 0.0;
     double h[NUM_LAYERS][HIDDEN], hnew[NUM_LAYERS][HIDDEN];
     memset(h, 0, sizeof h);
     double xin[HIDDEN], wx[HIDDEN], uh[HIDDEN], hr[HIDDEN];
@@ -832,7 +836,7 @@ static void sample(int seed, int n) {
 #ifdef USE_LN
     double pre[HIDDEN], nh[HIDDEN];
 #endif
-    int tok = seed & (VOCAB - 1);
+    int tok = (force ? force[0] : seed) & (VOCAB - 1);
 
     for (int step = 0; step < n; step++) {
         for (int j = 0; j < EMBED; j++) emb[j] = Wemb[tok][j];
@@ -882,6 +886,12 @@ static void sample(int seed, int n) {
         for (int i = 0; i < VOCAB; i++) y[i] += by[i];
         softmax(p, y, VOCAB);
 
+        if (force) {
+            int nx = force[step + 1] & (VOCAB - 1);
+            nll -= log(p[nx] > 1e-300 ? p[nx] : 1e-300);
+            tok = nx;
+            continue;
+        }
         double r = (double)rand() / ((double)RAND_MAX + 1.0), c = 0.0;
         int next = VOCAB - 1;
         for (int i = 0; i < VOCAB; i++) { c += p[i]; if (r < c) { next = i; break; } }
@@ -889,8 +899,12 @@ static void sample(int seed, int n) {
         putchar(isprint(ch) || ch == '\n' ? ch : ' ');
         tok = next;
     }
+    if (force) return n > 0 ? nll / n : 0.0;
     putchar('\n');
+    return 0.0;
 }
+
+static void sample(int seed, int n) { (void)rnn_run(seed, n, NULL); }
 
 /* ------------------------------------------------------------------ */
 /*  Checkpoint persistence: lets the model accumulate skills across     */
@@ -2379,6 +2393,7 @@ static void print_usage(const char *prog) {
 "                            OPT-IN: the model asks Opus for ideas and LEARNS from\n"
 "                            the answers (updates its weights, never its code)\n"
 "  %s --generate [n] [seed]  print n chars from the checkpoint (no training)\n"
+"  (binary) --eval FILE [n]      score the model on FILE: mean loss/char over n chars (default 20000)\n"
 "  %s --gradcheck          numerically verify backprop (build tiny first)\n"
 "  %s --help | -h          show this help\n"
 "  %s --version            print version\n"
@@ -2446,7 +2461,7 @@ int main(int argc, char **argv) {
             { "--train", 1 }, { "--agent", 1 }, { "--tui", 0 }, { "--serve", 0 },
             { "--quantize", 1 }, { "--sample-quant", 1 }, { "--quantize-train", 1 },
             { "--ask-opus", 1 }, { "--self-study", 0 }, { "--generate", 0 },
-            { "--gradcheck", 0 }, { NULL, 0 } };
+            { "--gradcheck", 0 }, { "--eval", 1 }, { NULL, 0 } };
         int i = 0;
         while (opts[i].name && strcmp(argv[1], opts[i].name) != 0) i++;
         if (!opts[i].name) {
@@ -2540,6 +2555,23 @@ int main(int argc, char **argv) {
         printf("Loaded quantized model '%s'. Sample (seeded 't'):\n  \"", argv[2]);
         sample('t', n);
         printf("\"\n");
+        return 0;
+    }
+
+    /* ---- evaluation: mean loss/char on a text file, weights unchanged ---- */
+    if (argc >= 3 && strcmp(argv[1], "--eval") == 0) {
+        if (load_model(CKPT_PATH) != 1) { fprintf(stderr, "no usable checkpoint '%s'\n", CKPT_PATH); return 1; }
+        FILE *f = fopen(argv[2], "rb");
+        if (!f) { perror(argv[2]); return 1; }
+        size_t cap = 1 << 20;   /* score the first 1 MB at most */
+        unsigned char *buf = malloc(cap);
+        size_t len = buf ? fread(buf, 1, cap, f) : 0;
+        fclose(f);
+        if (len < 2) { fprintf(stderr, "eval file too small\n"); free(buf); return 1; }
+        int max = (argc >= 4) ? atoi(argv[3]) : 20000;
+        int n = (int)len - 1 < max ? (int)len - 1 : max;
+        printf("eval loss/char = %.4f over %d chars of %s\n", rnn_run(0, n, buf), n, argv[2]);
+        free(buf);
         return 0;
     }
 
