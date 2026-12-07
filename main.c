@@ -827,8 +827,18 @@ static void gradcheck(void) {
 /* Run the model for n steps. With force == NULL it samples and prints
  * (generation); otherwise it reads force[0..n] as the input text and
  * returns the mean cross-entropy (nats/char) of predicting force[1..n]. */
+/* Chat generation state (set by chat_reply): the model first reads g_prime
+ * (teacher-forced, no output), then samples into g_out at temperature g_temp,
+ * stopping at a blank line or when it starts a new "User:" turn. */
+static const char *g_prime = NULL;
+static char *g_out = NULL;
+static size_t g_outsz = 0;
+static double g_temp = 1.0;
+
 static double rnn_run(int seed, int n, const unsigned char *force) {
     double nll = 0.0;
+    int plen = (!force && g_prime) ? (int)strlen(g_prime) : 0;
+    size_t olen = 0;
     double h[NUM_LAYERS][HIDDEN], hnew[NUM_LAYERS][HIDDEN];
     memset(h, 0, sizeof h);
     double xin[HIDDEN], wx[HIDDEN], uh[HIDDEN], hr[HIDDEN];
@@ -836,7 +846,8 @@ static double rnn_run(int seed, int n, const unsigned char *force) {
 #ifdef USE_LN
     double pre[HIDDEN], nh[HIDDEN];
 #endif
-    int tok = (force ? force[0] : seed) & (VOCAB - 1);
+    int tok = (force ? force[0] : plen ? (unsigned char)g_prime[0] : seed) & (VOCAB - 1);
+    if (plen) n += plen - 1;
 
     for (int step = 0; step < n; step++) {
         for (int j = 0; j < EMBED; j++) emb[j] = Wemb[tok][j];
@@ -886,6 +897,15 @@ static double rnn_run(int seed, int n, const unsigned char *force) {
         for (int i = 0; i < VOCAB; i++) y[i] += by[i];
         softmax(p, y, VOCAB);
 
+        if (step < plen - 1) {                 /* still reading the prompt */
+            tok = (unsigned char)g_prime[step + 1] & (VOCAB - 1);
+            continue;
+        }
+        if (g_temp != 1.0 && !force) {         /* sharpen (T<1) or flatten (T>1) */
+            double sum = 0.0;
+            for (int i = 0; i < VOCAB; i++) { p[i] = pow(p[i], 1.0 / g_temp); sum += p[i]; }
+            for (int i = 0; i < VOCAB; i++) p[i] /= sum;
+        }
         if (force) {
             int nx = force[step + 1] & (VOCAB - 1);
             nll -= log(p[nx] > 1e-300 ? p[nx] : 1e-300);
@@ -896,15 +916,39 @@ static double rnn_run(int seed, int n, const unsigned char *force) {
         int next = VOCAB - 1;
         for (int i = 0; i < VOCAB; i++) { c += p[i]; if (r < c) { next = i; break; } }
         int ch = next;
+        if (g_out) {
+            if (olen + 1 < g_outsz) { g_out[olen++] = (char)(isprint(ch) || ch == '\n' ? ch : ' '); g_out[olen] = '\0'; }
+            if ((olen >= 2 && g_out[olen - 1] == '\n' && g_out[olen - 2] == '\n') ||
+                (olen >= 6 && memcmp(g_out + olen - 6, "\nUser:", 6) == 0) || olen + 1 >= g_outsz)
+                break;
+            tok = next;
+            continue;
+        }
         putchar(isprint(ch) || ch == '\n' ? ch : ' ');
         tok = next;
     }
     if (force) return n > 0 ? nll / n : 0.0;
+    if (g_out) return 0.0;
     putchar('\n');
     return 0.0;
 }
 
 static void sample(int seed, int n) { (void)rnn_run(seed, n, NULL); }
+
+/* Reply to `prompt` (already formatted, ending in "Sentinel:"): returns the
+ * generated turn in out, trimmed at the next "User:" / blank line. */
+static void chat_reply(const char *prompt, char *out, size_t outsz, int maxn) {
+    const char *e = getenv("SLM_TEMP");
+    g_temp = e ? atof(e) : 0.7;
+    if (g_temp <= 0.05) g_temp = 0.05;
+    g_prime = prompt; g_out = out; g_outsz = outsz; out[0] = '\0';
+    (void)rnn_run(0, maxn, NULL);
+    g_prime = NULL; g_out = NULL; g_temp = 1.0;
+    size_t L = strlen(out);
+    if (L >= 5 && memcmp(out + L - 5, "User:", 5) == 0) L -= 5;
+    while (L && (out[L - 1] == '\n' || out[L - 1] == ' ')) L--;
+    out[L] = '\0';
+}
 
 /* ------------------------------------------------------------------ */
 /*  Checkpoint persistence: lets the model accumulate skills across     */
@@ -1923,13 +1967,14 @@ static void agent_emit(void *ctx, const char *buf, size_t n) {
 static int run_agent(int tier, const char *task) {
     if (tier < 0 || tier > 2) tier = 1;
     int terse = getenv("SLM_AGENT_TERSE") != NULL;   /* compact output for big fan-outs */
+    int facts = getenv("SLM_AGENT_FACTS") != NULL;   /* chat: only the command output */
     int plan_only = getenv("SLM_NO_EXEC") != NULL;
     const char *kinds[] = { "CYBERSECURITY", "CODING", "GENERAL" };
     char cmd[4096], tmpdir[64];
     int kind = build_command(task, cmd, sizeof cmd, tmpdir, sizeof tmpdir, plan_only);
     if (kind < 0 || kind > 2) kind = 2;
 
-    if (!terse) {
+    if (!terse && !facts) {
         printf("\n  ┌─ sub-agent pid=%d  specialism=%s  tier=%s "
                "(param-budget≈%dK, %ds cap)\n",
                (int)getpid(), kinds[kind], TIER_NAME[tier],
@@ -1949,7 +1994,7 @@ static int run_agent(int tier, const char *task) {
         return 2;
     }
 
-    if (!terse) { printf("  │  exec: %s\n  │  ----- output -----\n", cmd); fflush(stdout); }
+    if (!terse && !facts) { printf("  │  exec: %s\n  │  ----- output -----\n", cmd); fflush(stdout); }
 
     AgentOut ao; memset(&ao, 0, sizeof ao);
     ao.terse = terse; ao.at_bol = 1;
@@ -1963,6 +2008,7 @@ static int run_agent(int tier, const char *task) {
                ao.first, ao.fl ? " " : "", code);
     } else {
         if (!ao.at_bol) putchar('\n');
+        if (facts) return code;
         if (code == 124) printf("  │  [compute budget exceeded — stopped at %ds cap]\n",
                                  TIER_TIMEOUT[tier]);
         printf("  └─ sub-agent pid=%d finished (exit %d)\n", (int)getpid(), code);
@@ -2418,6 +2464,7 @@ static void print_usage(const char *prog) {
 "                            OPT-IN: the model asks Opus for ideas and LEARNS from\n"
 "                            the answers (updates its weights, never its code)\n"
 "  %s --generate [n] [seed]  print n chars from the checkpoint (no training)\n"
+"  (binary) --chat               talk to the model (CVE questions also run a corpus lookup); SLM_TEMP=0.7\n"
 "  (binary) --eval FILE [n]      score the model on FILE: mean loss/char over n chars (default 20000)\n"
 "  %s --gradcheck          numerically verify backprop (build tiny first)\n"
 "  %s --help | -h          show this help\n"
@@ -2486,7 +2533,7 @@ int main(int argc, char **argv) {
             { "--train", 1 }, { "--agent", 1 }, { "--tui", 0 }, { "--serve", 0 },
             { "--quantize", 1 }, { "--sample-quant", 1 }, { "--quantize-train", 1 },
             { "--ask-opus", 1 }, { "--self-study", 0 }, { "--generate", 0 },
-            { "--gradcheck", 0 }, { "--eval", 1 }, { NULL, 0 } };
+            { "--gradcheck", 0 }, { "--eval", 1 }, { "--chat", 0 }, { NULL, 0 } };
         int i = 0;
         while (opts[i].name && strcmp(argv[1], opts[i].name) != 0) i++;
         if (!opts[i].name) {
@@ -2580,6 +2627,44 @@ int main(int argc, char **argv) {
         printf("Loaded quantized model '%s'. Sample (seeded 't'):\n  \"", argv[2]);
         sample('t', n);
         printf("\"\n");
+        return 0;
+    }
+
+    /* ---- chat: the model reads the conversation so far and writes a reply ---- */
+    if (argc >= 2 && strcmp(argv[1], "--chat") == 0) {
+        if (load_model(CKPT_PATH) != 1) { fprintf(stderr, "no usable checkpoint '%s'\n", CKPT_PATH); return 1; }
+        static char hist[1024], prompt[1400], reply[700], line[512];
+        hist[0] = '\0';
+        int tty = isatty(0);
+        printf("Sentinel chat (Ctrl-D to quit). Ask about CVEs, attacks, defences, or just talk.\n");
+        for (;;) {
+            if (tty) { printf("\nYou: "); fflush(stdout); }
+            if (!fgets(line, sizeof line, stdin)) break;
+            line[strcspn(line, "\r\n")] = '\0';
+            if (!line[0]) continue;
+            char low[512]; size_t i;
+            for (i = 0; line[i] && i < sizeof low - 1; i++) low[i] = (char)tolower((unsigned char)line[i]);
+            low[i] = '\0';
+            if (strstr(low, "cve") || strstr(low, "vuln") || strstr(low, "exploit")) {
+                setenv("SLM_AGENT_FACTS", "1", 1);
+                (void)run_agent(0, line);
+                unsetenv("SLM_AGENT_FACTS");          /* facts come from the corpus */
+            }
+            snprintf(prompt, sizeof prompt, "%sUser: %s\nSentinel:", hist, line);
+            chat_reply(prompt, reply, sizeof reply, 400);
+            printf("Sentinel:%s\n", reply);
+            fflush(stdout);
+            /* keep the tail of the conversation as context for the next turn */
+            char turn[1300];
+            snprintf(turn, sizeof turn, "User: %s\nSentinel:%s\n\n", line, reply);
+            size_t hl = strlen(hist), tl = strlen(turn);
+            if (hl + tl >= sizeof hist) {
+                size_t drop = hl + tl - sizeof hist + 1;
+                if (drop > hl) { hist[0] = '\0'; hl = 0; }
+                else { memmove(hist, hist + drop, hl - drop + 1); hl -= drop; }
+            }
+            if (tl < sizeof hist) memcpy(hist + hl, turn, tl + 1);
+        }
         return 0;
     }
 
