@@ -7,6 +7,7 @@
 #
 #   ./autotune.sh TRAIN.txt HELDOUT.txt          run every variant not yet scored
 #   MINUTES=30 ./autotune.sh ...                 time per variant (default 60)
+#   LIMIT=2 ./autotune.sh ...                    stop after 2 variants (resume later)
 #   ./autotune.sh --results                      show the leaderboard
 #
 # Output (in autotune/): results.tsv (leaderboard), best.bin + best.flags (the
@@ -47,10 +48,13 @@ mid-3L      | -DUSE_LN -DHIDDEN=512 -DNUM_LAYERS=3            | 0.002
 [ -f "$RES" ] || printf 'variant\theldout\tsteps\tminutes\tflags\tlr\n' > "$RES"
 best_score() { tail -n +2 "$RES" | sort -t$'\t' -k2 -g | head -1 | cut -f2; }
 
+ran=0
 echo "$VARIANTS" | while IFS='|' read -r name flags lr; do
     name="$(echo "$name" | xargs)"; flags="$(echo "$flags" | xargs)"; lr="$(echo "$lr" | xargs)"
     [ -n "$name" ] || continue
     if cut -f1 "$RES" | grep -qx "$name"; then echo "skip $name (already scored)"; continue; fi
+    if [ -n "${LIMIT:-}" ] && [ "$ran" -ge "$LIMIT" ]; then echo "LIMIT reached — re-run to continue"; break; fi
+    ran=$((ran+1))
     bin="$DIR/$name"; ck="$DIR/$name.bin"
     rm -f "$ck"
     echo "== $name: building"
