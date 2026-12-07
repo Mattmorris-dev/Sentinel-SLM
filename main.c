@@ -61,7 +61,14 @@
  *   gcc -O2 -mcmodel=large -o sentinel     main.c -lm                 (big, default)
  *   gcc -O2 -DHIDDEN=256 -DEMBED=64 -DNUM_LAYERS=2 -o sentinel-slm main.c -lm  (small) */
 #ifndef VOCAB
+#ifdef USE_BPE
+#define VOCAB       1024    /* BPE: 256 byte tokens + 768 learned merges */
+#else
 #define VOCAB       128     /* character-level tokenizer: 7-bit ASCII   */
+#endif
+#endif
+#if defined(USE_BPE) && (VOCAB < 257 || VOCAB > 65535)
+#error "USE_BPE needs 257 <= VOCAB <= 65535 (256 byte tokens + at least one merge)"
 #endif
 #ifndef EMBED
 #define EMBED       128     /* learned embedding dimension              */
@@ -96,7 +103,8 @@
  * hours on a Pi — train on a faster box and copy sentinel.bin, or run
  * overnight. Lower HIDDEN for faster iteration. To push past ~80M params,
  * build with -DUSE_FLOAT (halves RAM, speeds matmuls). VOCAB must stay a power
- * of two (the tokenizer masks with VOCAB-1). Dimension-generic otherwise. */
+ * of two in a character build (the tokenizer masks with VOCAB-1); a -DUSE_BPE
+ * build takes any 257..65535. Dimension-generic otherwise. */
 
 /* Optional weight tying (-DTIE_WEIGHTS): reuse the input embedding as the
  * output projection (a classic LM trick — the embedding gets gradient signal
@@ -130,7 +138,14 @@
  *                   and SIMD-friendly kernels (roughly 2x faster training).
  *                   The checkpoint format is unchanged (tensors are still
  *                   stored as doubles), so float and double builds load each
- *                   other's checkpoints. --gradcheck needs a double build. */
+ *                   other's checkpoints. --gradcheck needs a double build.
+ *   -DUSE_BPE       byte-level BPE tokens instead of characters: each step
+ *                   covers more text (~2.5 chars/token at 1024 tokens, ~3.5
+ *                   at 4096 on the CVE/chat mix). VOCAB is then the token count
+ *                   (default 1024 = 256 bytes + 768 merges). The merges come
+ *                   from BPE_PATH (default "sentinel.bpe"), made with
+ *                   `--bpe-train OUT.bpe N FILE...`; the checkpoint records a
+ *                   hash of it and refuses any other tokenizer. */
 
 /* Scalar type of every model tensor, gradient, Adam moment and activation.
  * Loss sums, the learning-rate schedule and the PRNG stay double. */
@@ -817,13 +832,243 @@ static double train_step(const int *inputs, const int *targets,
     return loss;
 }
 
+/* ================================================================== */
+/*  Tokenizer.  Default: one token per character (byte & (VOCAB-1)).   */
+/*  With -DUSE_BPE: byte-level BPE.  Tokens 0-255 are raw bytes, token  */
+/*  256+i is merge i (a pair of earlier tokens).  Text is first split   */
+/*  into words (a run of letters, digits, punctuation or whitespace,    */
+/*  taking at most one leading space, GPT-2 style) so merges never      */
+/*  cross word boundaries.  The merges file is plain text:              */
+/*      sentinel-bpe 1 <N>                                              */
+/*      <a> <b>          (N lines; merge i makes token 256+i)           */
+/* ================================================================== */
+#ifndef BPE_PATH
+#define BPE_PATH "sentinel.bpe"
+#endif
+#define BPE_MAX_WORD   64              /* longer runs are split into 64-byte words */
+#define BPE_MAX_MERGES (65535 - 256)   /* ids fit in 16 bits; 0xFFFFFFFF = empty slot */
+
+/* 0 = whitespace, 1 = letter (or any non-ASCII byte), 2 = digit, 3 = other */
+static int pt_class(unsigned char c) {
+    if (c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\v' || c == '\f') return 0;
+    if (c >= 128 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return 1;
+    if (c >= '0' && c <= '9') return 2;
+    return 3;
+}
+
+/* End of the pre-token word that starts at s[i]. */
+static size_t pretok_end(const unsigned char *s, size_t len, size_t i) {
+    size_t j = i, lim = i + BPE_MAX_WORD < len ? i + BPE_MAX_WORD : len;
+    if (s[j] == ' ' && j + 1 < lim && pt_class(s[j + 1]) != 0) j++;   /* " word" */
+    int k = pt_class(s[j]);
+    while (j < lim && pt_class(s[j]) == k) j++;
+    /* a whitespace run leaves its last space to lead the next word */
+    if (k == 0 && j < len && j - i > 1 && s[j - 1] == ' ' && pt_class(s[j]) != 0) j--;
+    return j;
+}
+
+/* Open-addressing map from a token pair (a<<16|b) to an int64 (a count while
+ * learning merges, a merge rank while encoding). */
+typedef struct { uint32_t *key; int64_t *val; size_t cap, n; } PairMap;
+#define PM_EMPTY 0xFFFFFFFFu
+static size_t pm_hash(uint32_t k) {
+    k ^= k >> 16; k *= 0x7feb352du; k ^= k >> 15; k *= 0x846ca68bu; k ^= k >> 16;
+    return k;
+}
+static int pm_init(PairMap *m, size_t cap) {
+    m->cap = cap; m->n = 0;
+    m->key = malloc(cap * sizeof *m->key);
+    m->val = calloc(cap, sizeof *m->val);
+    if (!m->key || !m->val) { free(m->key); free(m->val); m->key = NULL; m->val = NULL; return 0; }
+    memset(m->key, 0xFF, cap * sizeof *m->key);
+    return 1;
+}
+static void pm_free(PairMap *m) { free(m->key); free(m->val); m->key = NULL; m->val = NULL; }
+/* Value slot for k, or NULL if absent (create = 0) / out of memory. The
+ * pointer is only valid until the next create. */
+static int64_t *pm_slot(PairMap *m, uint32_t k, int create) {
+    if (create && (m->n + 1) * 2 > m->cap) {         /* keep load <= 1/2 */
+        PairMap g;
+        if (!pm_init(&g, m->cap * 2)) return NULL;
+        for (size_t i = 0; i < m->cap; i++)
+            if (m->key[i] != PM_EMPTY) {
+                size_t h = pm_hash(m->key[i]) & (g.cap - 1);
+                while (g.key[h] != PM_EMPTY) h = (h + 1) & (g.cap - 1);
+                g.key[h] = m->key[i]; g.val[h] = m->val[i];
+            }
+        g.n = m->n; pm_free(m); *m = g;
+    }
+    size_t h = pm_hash(k) & (m->cap - 1);
+    while (m->key[h] != PM_EMPTY) {
+        if (m->key[h] == k) return &m->val[h];
+        h = (h + 1) & (m->cap - 1);
+    }
+    if (!create) return NULL;
+    m->key[h] = k; m->n++;
+    return &m->val[h];
+}
+#define PAIR(a, b) (((uint32_t)(a) << 16) | (uint32_t)(b))
+
+/* FNV-1a over 32-bit words: identifies a merges list. */
+static uint32_t fnv_u32(uint32_t h, uint32_t v) {
+    for (int i = 0; i < 4; i++) { h ^= (v >> (8 * i)) & 0xFFu; h *= 16777619u; }
+    return h;
+}
+static uint32_t bpe_hash(const int *ma, const int *mb, int n) {
+    uint32_t h = fnv_u32(2166136261u, (uint32_t)n);
+    for (int i = 0; i < n; i++) { h = fnv_u32(h, (uint32_t)ma[i]); h = fnv_u32(h, (uint32_t)mb[i]); }
+    return h ? h : 1;      /* 0 in the checkpoint header means "character model" */
+}
+
+#ifdef USE_BPE
+static PairMap  g_bpe_rank;                /* pair -> merge index               */
+static uint32_t g_bpe_hash = 0;            /* stored in the checkpoint header   */
+static unsigned char *g_tok_pool;          /* bytes of every token, back to back */
+static int g_tok_off[VOCAB], g_tok_len[VOCAB];
+
+/* Load the merges file; 1 = ok. Every token's byte string is precomputed. */
+static int bpe_load(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "tokenizer '%s' not found: this is a BPE build (-DUSE_BPE). Make one with\n"
+                "  --bpe-train %s %d FILE...   or point -DBPE_PATH at an existing .bpe file\n",
+                path, path, VOCAB - 256);
+        return 0;
+    }
+    int n = -1, ver = 0, ok = 1;
+    if (fscanf(f, "sentinel-bpe %d %d", &ver, &n) != 2 || ver != 1 || n < 1 || n > BPE_MAX_MERGES) {
+        fprintf(stderr, "tokenizer '%s': not a sentinel-bpe v1 merges file\n", path);
+        fclose(f); return 0;
+    }
+    if (n != VOCAB - 256) {
+        fprintf(stderr, "tokenizer '%s' has %d merges (%d tokens) but this build has VOCAB=%d;\n"
+                "  rebuild with -DVOCAB=%d or train a tokenizer with %d merges\n",
+                path, n, 256 + n, VOCAB, 256 + n, VOCAB - 256);
+        fclose(f); return 0;
+    }
+    int *ma = malloc(n * sizeof *ma), *mb = malloc(n * sizeof *mb);
+    if (!ma || !mb || !pm_init(&g_bpe_rank, 4096)) { free(ma); free(mb); fclose(f); return 0; }
+    for (int i = 0; i < n && ok; i++) {
+        if (fscanf(f, "%d %d", &ma[i], &mb[i]) != 2 ||
+            ma[i] < 0 || mb[i] < 0 || ma[i] >= 256 + i || mb[i] >= 256 + i) ok = 0;
+        else {
+            int64_t *r = pm_slot(&g_bpe_rank, PAIR(ma[i], mb[i]), 1);
+            if (!r) ok = 0; else if (*r == 0) *r = i + 1;      /* rank+1; first wins */
+        }
+    }
+    fclose(f);
+    size_t total = 256;
+    for (int i = 0; i < 256; i++) { g_tok_off[i] = i; g_tok_len[i] = 1; }
+    for (int i = 0; ok && i < n; i++) {
+        g_tok_len[256 + i] = g_tok_len[ma[i]] + g_tok_len[mb[i]];
+        total += (size_t)g_tok_len[256 + i];
+    }
+    if (ok && !(g_tok_pool = malloc(total))) ok = 0;
+    if (ok) {
+        for (int i = 0; i < 256; i++) g_tok_pool[i] = (unsigned char)i;
+        size_t o = 256;
+        for (int i = 0; i < n; i++) {
+            g_tok_off[256 + i] = (int)o;
+            memcpy(g_tok_pool + o, g_tok_pool + g_tok_off[ma[i]], (size_t)g_tok_len[ma[i]]);
+            memcpy(g_tok_pool + o + g_tok_len[ma[i]], g_tok_pool + g_tok_off[mb[i]], (size_t)g_tok_len[mb[i]]);
+            o += (size_t)g_tok_len[256 + i];
+        }
+        g_bpe_hash = bpe_hash(ma, mb, n);
+    } else {
+        fprintf(stderr, "tokenizer '%s': bad merge line\n", path);
+    }
+    free(ma); free(mb);
+    return ok;
+}
+
+/* Encode one pre-token word: repeatedly merge the lowest-ranked adjacent pair
+ * (all its occurrences, left to right) — the order the merges were learned. */
+static int bpe_encode_word(const unsigned char *w, int len, int *out) {
+    int s[BPE_MAX_WORD], n = len;
+    for (int i = 0; i < n; i++) s[i] = w[i];
+    while (n >= 2) {
+        int64_t best = INT64_MAX;
+        int a = -1, b = -1, o = 0;
+        for (int i = 0; i < n - 1; i++) {
+            int64_t *r = pm_slot(&g_bpe_rank, PAIR(s[i], s[i + 1]), 0);
+            if (r && *r < best) { best = *r; a = s[i]; b = s[i + 1]; }
+        }
+        if (best == INT64_MAX) break;
+        int c = 256 + (int)best - 1;
+        for (int i = 0; i < n; ) {
+            if (i < n - 1 && s[i] == a && s[i + 1] == b) { s[o++] = c; i += 2; }
+            else s[o++] = s[i++];
+        }
+        n = o;
+    }
+    memcpy(out, s, (size_t)n * sizeof *out);
+    return n;
+}
+
+/* Encode len bytes into out (room for len ids); returns the token count. */
+static int bpe_encode(const char *text, size_t len, int *out) {
+    const unsigned char *s = (const unsigned char *)text;
+    int n = 0;
+    for (size_t i = 0; i < len; ) {
+        size_t j = pretok_end(s, len, i);
+        n += bpe_encode_word(s + i, (int)(j - i), out + n);
+        i = j;
+    }
+    return n;
+}
+#define TOK_HASH        g_bpe_hash
+#define BYTE_TOK(c)     ((int)(unsigned char)(c))
+#define TOK_AT(ids, data, i) ((ids)[i])
+#else
+#define TOK_HASH        0u
+#define BYTE_TOK(c)     ((unsigned char)(c) & (VOCAB - 1))
+#define TOK_AT(ids, data, i) ((unsigned char)(data)[i] & (VOCAB - 1))
+#endif
+
+/* Token ids of a text, for TOK_AT. A BPE build returns a malloc'd array (the
+ * caller frees it; NULL + *n = 0 if out of memory); a character build needs
+ * none, returns NULL and reads the bytes themselves. */
+static int *text_ids(const char *s, int len, int *n) {
+#ifdef USE_BPE
+    int *ids = malloc(((size_t)len + 1) * sizeof *ids);
+    *n = 0;
+    if (!ids) return NULL;
+    *n = bpe_encode(s, (size_t)len, ids);
+    int *shrunk = realloc(ids, ((size_t)*n + 1) * sizeof *ids);
+    return shrunk ? shrunk : ids;
+#else
+    (void)s;
+    *n = len;
+    return NULL;
+#endif
+}
+
+/* The bytes token `id` stands for. */
+static int tok_text(int id, const unsigned char **p) {
+#ifdef USE_BPE
+    *p = g_tok_pool + g_tok_off[id];
+    return g_tok_len[id];
+#else
+    static unsigned char b[1];
+    b[0] = (unsigned char)id; *p = b;
+    return 1;
+#endif
+}
+
 /* ------------------------------------------------------------------ */
 /*  Train on a text buffer for a number of iterations.                 */
 /* ------------------------------------------------------------------ */
 static int save_model(const char *path);    /* defined below; used for auto-save */
 
 static void train(const char *data, int data_len, int iters, int verbose) {
-    if (data_len < SEQ_LEN + 1) return;
+    int ntok;
+    int *ids = text_ids(data, data_len, &ntok);
+    if (ntok < SEQ_LEN + 1) { free(ids); return; }
+#ifdef USE_BPE
+    double cpt = (double)data_len / ntok;            /* chars per token */
+    if (verbose)
+        printf("BPE: %d bytes -> %d tokens (%.2f chars/token)\n", data_len, ntok, cpt);
+#endif
     real hprev[NUM_LAYERS][HIDDEN];
     memset(hprev, 0, sizeof hprev);
     int p = 0;
@@ -834,10 +1079,10 @@ static void train(const char *data, int data_len, int iters, int verbose) {
       g_sched_len = (d && strcmp(d, "cosine") == 0) ? iters : 0; }
     for (int it = 0; it < iters; it++) {
         g_sched_pos = it;
-        if (p + SEQ_LEN + 1 >= data_len) { p = 0; memset(hprev, 0, sizeof hprev); }
+        if (p + SEQ_LEN + 1 >= ntok) { p = 0; memset(hprev, 0, sizeof hprev); }
         for (int k = 0; k < SEQ_LEN; k++) {
-            inputs[k]  = (unsigned char)data[p + k]     & (VOCAB - 1);
-            targets[k] = (unsigned char)data[p + k + 1] & (VOCAB - 1);
+            inputs[k]  = TOK_AT(ids, data, p + k);
+            targets[k] = TOK_AT(ids, data, p + k + 1);
         }
         double loss = train_step(inputs, targets, hprev);
         double per_char = loss / SEQ_LEN;
@@ -845,13 +1090,19 @@ static void train(const char *data, int data_len, int iters, int verbose) {
         corr *= 0.99;
         smooth = ema / (1.0 - corr);
         p += SEQ_LEN;
+#ifdef USE_BPE
+        if (verbose && (it % 200 == 0 || it == iters - 1))
+            printf("  iter %5d/%d   loss/tok = %.4f  (~%.4f/char)\n", it, iters, smooth, smooth / cpt);
+#else
         if (verbose && (it % 200 == 0 || it == iters - 1))
             printf("  iter %5d/%d   loss/char = %.4f\n", it, iters, smooth);
+#endif
         if (verbose && it > 0 && it % CKPT_EVERY == 0) {
             if (save_model(CKPT_PATH))      /* crash-safety for long runs */
                 printf("  [auto-saved checkpoint at iter %d]\n", it);
         }
     }
+    free(ids);
 }
 
 /* ------------------------------------------------------------------ */
@@ -877,8 +1128,8 @@ static void gradcheck(void) {
     if ((int)(sizeof seed - 1) < SEQ_LEN + 1) { printf("gradcheck: seed too short\n"); return; }
     int inputs[SEQ_LEN], targets[SEQ_LEN];
     for (int k = 0; k < SEQ_LEN; k++) {
-        inputs[k]  = (unsigned char)seed[k]     & (VOCAB - 1);
-        targets[k] = (unsigned char)seed[k + 1] & (VOCAB - 1);
+        inputs[k]  = BYTE_TOK(seed[k]);
+        targets[k] = BYTE_TOK(seed[k + 1]);
     }
     real hprev0[NUM_LAYERS][HIDDEN];
     memset(hprev0, 0, sizeof hprev0);
@@ -929,9 +1180,12 @@ static void gradcheck(void) {
 /* ------------------------------------------------------------------ */
 /*  Generate text by sampling the model character by character.        */
 /* ------------------------------------------------------------------ */
-/* Run the model for n steps. With force == NULL it samples and prints
+/* Run the model. With force == NULL it samples and prints n characters
  * (generation); otherwise it reads force[0..n] as the input text and
- * returns the mean cross-entropy (nats/char) of predicting force[1..n]. */
+ * returns the mean cross-entropy per CHARACTER (nats/char) of predicting
+ * force[1..n]. A BPE build scores the tokens of force[1..n] (force[0] is
+ * read as a lone byte token, so the span is exactly the same n chars) and
+ * divides their total loss by n, so it compares fairly with a char model. */
 /* Chat generation state (set by chat_reply): the model first reads g_prime
  * (teacher-forced, no output), then samples into g_out at temperature g_temp,
  * stopping at a blank line or when it starts a new "User:" turn. */
@@ -942,7 +1196,30 @@ static double g_temp = 1.0;
 
 static double rnn_run(int seed, int n, const unsigned char *force) {
     double nll = 0.0;
-    int plen = (!force && g_prime) ? (int)strlen(g_prime) : 0;
+    /* seq[0..nseq-1]: tokens the model is fed (prompt / eval text); the
+     * prediction after each of the first nseq-1 is not sampled */
+    int *seq = NULL, nseq = 1;
+    if (force) {
+        seq = malloc(((size_t)n + 1) * sizeof *seq);
+        if (!seq) return 0.0;
+#ifdef USE_BPE
+        seq[0] = force[0];
+        nseq = 1 + bpe_encode((const char *)force + 1, (size_t)n, seq + 1);
+#else
+        for (int i = 0; i <= n; i++) seq[i] = force[i] & (VOCAB - 1);
+        nseq = n + 1;
+#endif
+    } else if (g_prime && g_prime[0]) {
+#ifdef USE_BPE
+        seq = text_ids(g_prime, (int)strlen(g_prime), &nseq);
+#else
+        nseq = (int)strlen(g_prime);
+        seq = malloc((size_t)nseq * sizeof *seq);
+        for (int i = 0; seq && i < nseq; i++) seq[i] = BYTE_TOK(g_prime[i]);
+#endif
+        if (!seq || nseq < 1) { free(seq); return 0.0; }
+    }
+    int nforced = nseq - 1, emitted = 0, stop = 0;
     size_t olen = 0;
     real h[NUM_LAYERS][HIDDEN], hnew[NUM_LAYERS][HIDDEN];
     memset(h, 0, sizeof h);
@@ -951,10 +1228,10 @@ static double rnn_run(int seed, int n, const unsigned char *force) {
 #ifdef USE_LN
     real pre[HIDDEN], nh[HIDDEN];
 #endif
-    int tok = (force ? force[0] : plen ? (unsigned char)g_prime[0] : seed) & (VOCAB - 1);
-    if (plen) n += plen - 1;
+    int tok = seq ? seq[0] : BYTE_TOK(seed);
 
-    for (int step = 0; step < n; step++) {
+    for (int step = 0; !stop; step++) {
+        if (step >= nforced && (force || emitted >= n)) break;
         for (int j = 0; j < EMBED; j++) emb[j] = Wemb[tok][j];
         for (int l = 0; l < NUM_LAYERS; l++) {
             const real *hp = h[l];
@@ -1002,36 +1279,43 @@ static double rnn_run(int seed, int n, const unsigned char *force) {
         for (int i = 0; i < VOCAB; i++) y[i] += by[i];
         softmax(p, y, VOCAB);
 
-        if (step < plen - 1) {                 /* still reading the prompt */
-            tok = (unsigned char)g_prime[step + 1] & (VOCAB - 1);
+        if (step < nforced) {                  /* reading the prompt / eval text */
+            int nx = seq[step + 1];
+            if (force) nll -= log(p[nx] > 1e-300 ? p[nx] : 1e-300);
+            tok = nx;
             continue;
         }
-        if (g_temp != 1.0 && !force) {         /* sharpen (T<1) or flatten (T>1) */
+        if (g_temp != 1.0) {                   /* sharpen (T<1) or flatten (T>1) */
             double sum = 0.0;
             for (int i = 0; i < VOCAB; i++) { p[i] = pow(p[i], 1.0 / g_temp); sum += p[i]; }
             for (int i = 0; i < VOCAB; i++) p[i] /= sum;
         }
-        if (force) {
-            int nx = force[step + 1] & (VOCAB - 1);
-            nll -= log(p[nx] > 1e-300 ? p[nx] : 1e-300);
-            tok = nx;
-            continue;
-        }
         double r = (double)rand() / ((double)RAND_MAX + 1.0), c = 0.0;
         int next = VOCAB - 1;
         for (int i = 0; i < VOCAB; i++) { c += p[i]; if (r < c) { next = i; break; } }
-        int ch = next;
-        if (g_out) {
-            if (olen + 1 < g_outsz) { g_out[olen++] = (char)(isprint(ch) || ch == '\n' ? ch : ' '); g_out[olen] = '\0'; }
+        /* print / collect the token's bytes; the chat stop rules are checked
+         * on the decoded text after every byte */
+        const unsigned char *tb;
+        int tl = tok_text(next, &tb);
+        for (int k = 0; k < tl && emitted < n; k++) {
+            int ch = tb[k];
+#ifdef USE_BPE
+            char oc = (char)(ch >= 128 || isprint(ch) || ch == '\n' ? ch : ' ');   /* keep UTF-8 */
+#else
+            char oc = (char)(isprint(ch) || ch == '\n' ? ch : ' ');
+#endif
+            emitted++;
+            if (!g_out) { putchar(oc); continue; }
+            if (olen + 1 < g_outsz) { g_out[olen++] = oc; g_out[olen] = '\0'; }
             if ((olen >= 2 && g_out[olen - 1] == '\n' && g_out[olen - 2] == '\n') ||
-                (olen >= 6 && memcmp(g_out + olen - 6, "\nUser:", 6) == 0) || olen + 1 >= g_outsz)
+                (olen >= 6 && memcmp(g_out + olen - 6, "\nUser:", 6) == 0) || olen + 1 >= g_outsz) {
+                stop = 1;
                 break;
-            tok = next;
-            continue;
+            }
         }
-        putchar(isprint(ch) || ch == '\n' ? ch : ' ');
         tok = next;
     }
+    free(seq);
     if (force) return n > 0 ? nll / n : 0.0;
     if (g_out) return 0.0;
     putchar('\n');
@@ -1118,7 +1402,8 @@ static int save_model(const char *path) {
     if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) return 0;
     FILE *f = fopen(tmp, "wb");
     if (!f) { fprintf(stderr, "checkpoint: cannot write '%s': %s\n", tmp, strerror(errno)); return 0; }
-    unsigned hdr[6] = { CKPT_MAGIC, VOCAB, EMBED, HIDDEN, NUM_LAYERS, 0 };
+    /* word 5: 0 for a character model, the tokenizer hash for a BPE one */
+    unsigned hdr[6] = { CKPT_MAGIC, VOCAB, EMBED, HIDDEN, NUM_LAYERS, TOK_HASH };
     CkptBlob b[CKPT_MAX_BLOBS];
     int nb = ckpt_blobs(b);
     int64_t step = g_adam_t;
@@ -1155,6 +1440,10 @@ static int load_model(const char *path) {
         why = "wrong format tag (built with a different LayerNorm setting, or not a Sentinel checkpoint)";
     else if (hdr[1] != VOCAB || hdr[2] != EMBED || hdr[3] != HIDDEN || hdr[4] != NUM_LAYERS)
         why = "made for a different model size";
+    else if (hdr[5] != TOK_HASH)
+        why = !hdr[5] ? "a character-level model (this build uses BPE tokens)"
+            : !TOK_HASH ? "a BPE model (this build is character-level; rebuild with -DUSE_BPE)"
+            : "trained with a different tokenizer (.bpe merges file) than " BPE_PATH;
     else if (fstat(fileno(f), &st) != 0)               why = "cannot stat";
     /* the step counter is 8 bytes, or 4 from a 32-bit build */
     else if ((long long)st.st_size != want + 8 && (long long)st.st_size != want + 4)
@@ -1426,22 +1715,24 @@ static double qat_step(const int *in, const int *tg, real hprev[NUM_LAYERS][HIDD
 /* Train `iters` steps with QAT at the given precision.  Shadow (latent backup)
  * is heap-allocated, so it never counts against the 2 GB static-data limit. */
 static void qat_train(const char *data, int data_len, int iters, int qmode) {
-    if (data_len < SEQ_LEN + 1) { fprintf(stderr, "QAT: corpus too small\n"); return; }
+    int ntok;
+    int *ids = text_ids(data, data_len, &ntok);
+    if (ntok < SEQ_LEN + 1) { fprintf(stderr, "QAT: corpus too small\n"); free(ids); return; }
     real *sWemb = malloc(sizeof Wemb), *sWg = malloc(sizeof Wg);
     real *sUg   = malloc(sizeof Ug),   *sWhy = malloc(sizeof Why);
     if (!sWemb || !sWg || !sUg || !sWhy) {
         fprintf(stderr, "QAT: out of memory for shadow weights\n");
-        free(sWemb); free(sWg); free(sUg); free(sWhy); return;
+        free(sWemb); free(sWg); free(sUg); free(sWhy); free(ids); return;
     }
     real hprev[NUM_LAYERS][HIDDEN];
     memset(hprev, 0, sizeof hprev);
     int p = 0, inputs[SEQ_LEN], targets[SEQ_LEN];
     double ema = 0.0, corr = 1.0, smooth = 0.0;   /* bias-corrected running mean, ~100-iter window */
     for (int it = 0; it < iters; it++) {
-        if (p + SEQ_LEN + 1 >= data_len) { p = 0; memset(hprev, 0, sizeof hprev); }
+        if (p + SEQ_LEN + 1 >= ntok) { p = 0; memset(hprev, 0, sizeof hprev); }
         for (int k = 0; k < SEQ_LEN; k++) {
-            inputs[k]  = (unsigned char)data[p + k]     & (VOCAB - 1);
-            targets[k] = (unsigned char)data[p + k + 1] & (VOCAB - 1);
+            inputs[k]  = TOK_AT(ids, data, p + k);
+            targets[k] = TOK_AT(ids, data, p + k + 1);
         }
         double loss = qat_step(inputs, targets, hprev, qmode, sWemb, sWg, sUg, sWhy);
         double per_char = loss / SEQ_LEN;
@@ -1450,13 +1741,17 @@ static void qat_train(const char *data, int data_len, int iters, int qmode) {
         smooth = ema / (1.0 - corr);
         p += SEQ_LEN;
         if (it % 200 == 0 || it == iters - 1)
+#ifdef USE_BPE
+            printf("  qat iter %5d/%d   loss/tok = %.4f\n", it, iters, smooth);
+#else
             printf("  qat iter %5d/%d   loss/char = %.4f\n", it, iters, smooth);
+#endif
         if (it > 0 && it % CKPT_EVERY == 0) {
             if (save_model(CKPT_PATH))      /* crash-safety: save latent weights */
                 printf("  [auto-saved latent checkpoint at iter %d]\n", it);
         }
     }
-    free(sWemb); free(sWg); free(sUg); free(sWhy);
+    free(sWemb); free(sWg); free(sUg); free(sWhy); free(ids);
 }
 
 /* ================================================================== */
@@ -2553,6 +2848,148 @@ static void corpus_append_path(Corpus *c, const char *path) {
 }
 
 /* ================================================================== */
+/*  --bpe-train OUT N FILE...: learn N byte-pair merges from a corpus.  */
+/*  Pair counts are kept over the UNIQUE pre-token words (with their     */
+/*  frequencies), not the raw stream, and only the words that contain    */
+/*  the chosen pair are rewritten after each merge, so tens of MB of     */
+/*  text take seconds to minutes on one core.                            */
+/* ================================================================== */
+typedef struct { int *sym; int len; int64_t cnt; } BpeWord;
+
+static uint32_t bytes_hash(const unsigned char *p, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
+    return h;
+}
+
+static void pairs_add(PairMap *pm, const BpeWord *w, int64_t sign) {
+    for (int i = 0; i + 1 < w->len; i++) {
+        int64_t *v = pm_slot(pm, PAIR(w->sym[i], w->sym[i + 1]), 1);
+        if (v) *v += sign * w->cnt;
+    }
+}
+
+static int bpe_train_cmd(const char *out, int nmerges, int nfiles, char **files) {
+    if (nmerges < 1 || nmerges > BPE_MAX_MERGES) {
+        fprintf(stderr, "--bpe-train: N (merges) must be 1..%d\n", BPE_MAX_MERGES);
+        return 2;
+    }
+    Corpus c = {0};
+    printf("Consolidating tokenizer corpus from %d path(s):\n", nfiles);
+    for (int i = 0; i < nfiles; i++) corpus_append_path(&c, files[i]);
+    if (c.len < 2) { fprintf(stderr, "corpus too small\n"); free(c.buf); return 1; }
+    const unsigned char *s = (const unsigned char *)c.buf;
+
+    /* 1. unique words with counts (open addressing on the word's bytes) */
+    size_t wcap = 1 << 16, nw = 0, singles = 0;
+    size_t *woff = malloc(wcap * sizeof *woff);
+    int *wlen = calloc(wcap, sizeof *wlen);
+    int64_t *wcnt = calloc(wcap, sizeof *wcnt);
+    if (!woff || !wlen || !wcnt) { fprintf(stderr, "out of memory\n"); return 1; }
+    for (size_t i = 0; i < c.len; ) {
+        size_t j = pretok_end(s, c.len, i);
+        int L = (int)(j - i);
+        if (L < 2) { singles++; i = j; continue; }      /* nothing to merge in it */
+        if ((nw + 1) * 2 > wcap) {                       /* grow */
+            size_t nc = wcap * 2;
+            size_t *no = malloc(nc * sizeof *no);
+            int *nl = calloc(nc, sizeof *nl);
+            int64_t *ncn = calloc(nc, sizeof *ncn);
+            if (!no || !nl || !ncn) { fprintf(stderr, "out of memory\n"); return 1; }
+            for (size_t k = 0; k < wcap; k++) if (wlen[k]) {
+                size_t h = bytes_hash(s + woff[k], (size_t)wlen[k]) & (nc - 1);
+                while (nl[h]) h = (h + 1) & (nc - 1);
+                no[h] = woff[k]; nl[h] = wlen[k]; ncn[h] = wcnt[k];
+            }
+            free(woff); free(wlen); free(wcnt);
+            woff = no; wlen = nl; wcnt = ncn; wcap = nc;
+        }
+        size_t h = bytes_hash(s + i, (size_t)L) & (wcap - 1);
+        while (wlen[h] && !(wlen[h] == L && memcmp(s + woff[h], s + i, (size_t)L) == 0))
+            h = (h + 1) & (wcap - 1);
+        if (!wlen[h]) { woff[h] = i; wlen[h] = L; nw++; }
+        wcnt[h]++;
+        i = j;
+    }
+
+    /* 2. words as symbol arrays, all in one pool */
+    size_t total = 0;
+    for (size_t k = 0; k < wcap; k++) total += (size_t)wlen[k];
+    BpeWord *W = malloc((nw ? nw : 1) * sizeof *W);
+    int *pool = malloc((total ? total : 1) * sizeof *pool);
+    if (!W || !pool) { fprintf(stderr, "out of memory\n"); return 1; }
+    size_t wi = 0, po = 0;
+    for (size_t k = 0; k < wcap; k++) if (wlen[k]) {
+        W[wi].sym = pool + po; W[wi].len = wlen[k]; W[wi].cnt = wcnt[k];
+        for (int q = 0; q < wlen[k]; q++) pool[po + q] = s[woff[k] + q];
+        po += (size_t)wlen[k]; wi++;
+    }
+    free(woff); free(wlen); free(wcnt);
+    printf("%zu bytes -> %zu unique multi-byte words. Learning %d merges...\n", c.len, nw, nmerges);
+    fflush(stdout);
+
+    /* 3. pair counts, then greedy merges */
+    PairMap pm;
+    if (!pm_init(&pm, 1 << 16)) { fprintf(stderr, "out of memory\n"); return 1; }
+    for (size_t k = 0; k < nw; k++) pairs_add(&pm, &W[k], 1);
+    int *ma = malloc((size_t)nmerges * sizeof *ma), *mb = malloc((size_t)nmerges * sizeof *mb);
+    if (!ma || !mb) { fprintf(stderr, "out of memory\n"); return 1; }
+    int m;
+    for (m = 0; m < nmerges; m++) {
+        int64_t bestv = 1; uint32_t bestk = PM_EMPTY;    /* a pair must occur >= 2 times */
+        for (size_t h = 0; h < pm.cap; h++)
+            if (pm.key[h] != PM_EMPTY &&
+                (pm.val[h] > bestv || (pm.val[h] == bestv && bestk != PM_EMPTY && pm.key[h] < bestk))) {
+                bestv = pm.val[h]; bestk = pm.key[h];
+            }
+        if (bestk == PM_EMPTY) break;
+        int a = (int)(bestk >> 16), b = (int)(bestk & 0xFFFFu), nt = 256 + m;
+        ma[m] = a; mb[m] = b;
+        for (size_t k = 0; k < nw; k++) {
+            BpeWord *w = &W[k];
+            int hit = 0;
+            for (int i = 0; i + 1 < w->len; i++) if (w->sym[i] == a && w->sym[i + 1] == b) { hit = 1; break; }
+            if (!hit) continue;
+            pairs_add(&pm, w, -1);
+            int o = 0;
+            for (int i = 0; i < w->len; ) {
+                if (i + 1 < w->len && w->sym[i] == a && w->sym[i + 1] == b) { w->sym[o++] = nt; i += 2; }
+                else w->sym[o++] = w->sym[i++];
+            }
+            w->len = o;
+            pairs_add(&pm, w, 1);
+        }
+        if ((m + 1) % 128 == 0 || m + 1 == nmerges) {
+            printf("  merge %4d/%d  (pair seen %lld times)\n", m + 1, nmerges, (long long)bestv);
+            fflush(stdout);
+        }
+    }
+    if (m < nmerges)
+        printf("  only %d merges possible (no pair occurs twice any more)\n", m);
+
+    /* tokens the corpus encodes to = words' final lengths (+1 per 1-byte word) */
+    double ntok = (double)singles;
+    for (size_t k = 0; k < nw; k++) ntok += (double)W[k].len * (double)W[k].cnt;
+
+    FILE *f = fopen(out, "w");
+    int ok = f != NULL;
+    if (ok) {
+        fprintf(f, "sentinel-bpe 1 %d\n", m);
+        for (int i = 0; i < m; i++) fprintf(f, "%d %d\n", ma[i], mb[i]);
+        ok = !ferror(f);
+        ok = (fclose(f) == 0) && ok;
+    }
+    if (!ok) fprintf(stderr, "--bpe-train: cannot write '%s'\n", out);
+    else {
+        printf("Wrote '%s': %d merges = %d tokens (hash %08x).\n", out, m, 256 + m, bpe_hash(ma, mb, m));
+        printf("Corpus: %zu bytes -> %.0f tokens = %.3f chars/token.\n", c.len, ntok, (double)c.len / ntok);
+        printf("Build with:  -DUSE_BPE -DVOCAB=%d -DBPE_PATH='\"%s\"'\n", 256 + m, out);
+    }
+    pm_free(&pm); free(W); free(pool); free(ma); free(mb); free(c.buf);
+    return ok ? 0 : 1;
+}
+
+/* ================================================================== */
 /*  Embedded bootstrap corpus (cybersecurity + coding flavoured).      */
 /* ================================================================== */
 static const char CORPUS[] =
@@ -2604,6 +3041,7 @@ static void print_usage(const char *prog) {
 "  %s --generate [n] [seed]  print n chars from the checkpoint (no training)\n"
 "  (binary) --chat               talk to the model (CVE questions also run a corpus lookup); SLM_TEMP=0.7\n"
 "  (binary) --eval FILE [n]      score the model on FILE: mean loss/char over n chars (default 20000)\n"
+"  (binary) --bpe-train OUT N FILE...  learn N BPE merges from FILE(s) for a -DUSE_BPE build\n"
 "  %s --gradcheck          numerically verify backprop (build tiny first)\n"
 "  %s --help | -h          show this help\n"
 "  %s --version            print version\n"
@@ -2672,7 +3110,8 @@ int main(int argc, char **argv) {
             { "--train", 1 }, { "--agent", 1 }, { "--tui", 0 }, { "--serve", 0 },
             { "--quantize", 1 }, { "--sample-quant", 1 }, { "--quantize-train", 1 },
             { "--ask-opus", 1 }, { "--self-study", 0 }, { "--generate", 0 },
-            { "--gradcheck", 0 }, { "--eval", 1 }, { "--chat", 0 }, { NULL, 0 } };
+            { "--gradcheck", 0 }, { "--eval", 1 }, { "--chat", 0 }, { "--bpe-train", 3 },
+            { NULL, 0 } };
         int i = 0;
         while (opts[i].name && strcmp(argv[1], opts[i].name) != 0) i++;
         if (!opts[i].name) {
@@ -2684,6 +3123,10 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+
+    /* ---- learn a BPE tokenizer (any build; no model weights involved) ---- */
+    if (argc >= 5 && strcmp(argv[1], "--bpe-train") == 0)
+        return bpe_train_cmd(argv[2], atoi(argv[3]), argc - 4, argv + 4);
 
     /* ---- optional online advisor: ask Claude Opus one question (opt-in) ---- */
     if (argc >= 3 && strcmp(argv[1], "--ask-opus") == 0) {
@@ -2723,6 +3166,9 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+#ifdef USE_BPE
+    if (!bpe_load(BPE_PATH)) return 1;      /* every model mode below needs the tokenizer */
+#endif
     srand(1234567u);
     init_weights();
 
@@ -2839,7 +3285,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "no checkpoint '%s' — generating from untrained weights\n", CKPT_PATH);
         int n = (argc >= 3) ? atoi(argv[2]) : 400;
         if (n <= 0) n = 400;
-        int seed = (argc >= 4 && argv[3][0]) ? (argv[3][0] & (VOCAB - 1)) : 't';
+        int seed = (argc >= 4 && argv[3][0]) ? BYTE_TOK(argv[3][0]) : 't';
         sample(seed, n);          /* prints n chars + newline to stdout */
         return 0;
     }
@@ -3002,12 +3448,14 @@ int main(int argc, char **argv) {
             spawned++;
         } else {
             /* online learning: turn the incoming stream into weight updates */
-            if (len >= SEQ_LEN + 1) {
+            int ntok;
+            int *ids = text_ids(line, (int)len, &ntok);
+            if (ntok >= SEQ_LEN + 1) {
                 int inp[SEQ_LEN], tgt[SEQ_LEN];
-                for (int s = 0; s + SEQ_LEN + 1 <= (int)len; s += SEQ_LEN) {
+                for (int s = 0; s + SEQ_LEN + 1 <= ntok; s += SEQ_LEN) {
                     for (int k = 0; k < SEQ_LEN; k++) {
-                        inp[k] = (unsigned char)line[s + k]     & (VOCAB - 1);
-                        tgt[k] = (unsigned char)line[s + k + 1] & (VOCAB - 1);
+                        inp[k] = TOK_AT(ids, line, s + k);
+                        tgt[k] = TOK_AT(ids, line, s + k + 1);
                     }
                     train_step(inp, tgt, hprev);
                 }
@@ -3016,6 +3464,7 @@ int main(int argc, char **argv) {
             } else {
                 printf("[input too short to train on: \"%s\"]\n", line);
             }
+            free(ids);
         }
         fflush(stdout);
     }
