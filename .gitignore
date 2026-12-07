@@ -41,3 +41,5 @@ cve-train.txt
 cvechunk-*
 cvelist/
 kev/
+sentinel-mid
+sentinel-tiny
