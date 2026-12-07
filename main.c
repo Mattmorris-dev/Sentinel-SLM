@@ -3227,6 +3227,8 @@ int main(int argc, char **argv) {
         if (load_model(CKPT_PATH) != 1) { fprintf(stderr, "no usable checkpoint '%s'\n", CKPT_PATH); return 1; }
         static char hist[1024], prompt[1400], reply[700], line[512];
         hist[0] = '\0';
+        { const char *sd = getenv("SLM_SEED");   /* varied replies unless a seed is pinned */
+          srand(sd ? (unsigned)atoi(sd) : (unsigned)time(NULL) ^ (unsigned)getpid()); }
         int tty = isatty(0);
         printf("Sentinel chat (Ctrl-D to quit). Ask about CVEs, attacks, defences, or just talk.\n");
         for (;;) {
