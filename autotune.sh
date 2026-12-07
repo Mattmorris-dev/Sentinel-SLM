@@ -36,11 +36,12 @@ SECS=${TUNE_SECS:-$(( ${MINUTES:-60} * 60 ))}
 THREADS="${SLM_THREADS:-$(nproc)}"
 CC="${CC:-gcc}"; OPT="${OPT:--O3 -march=native}"
 
-# name | compile flags | learning rate.  Add or remove lines freely.
+# name | compile flags | learning rate (suffix c = cosine decay).  Add or remove lines freely.
 VARIANTS='
 tiny-2L     | -DUSE_LN -DHIDDEN=256 -DEMBED=64 -DNUM_LAYERS=2 | 0.002
 tiny-3L     | -DUSE_LN -DHIDDEN=256 -DEMBED=64 -DNUM_LAYERS=3 | 0.002
 tiny-2L-lr4 | -DUSE_LN -DHIDDEN=256 -DEMBED=64 -DNUM_LAYERS=2 | 0.004
+tiny-2L-cos4| -DUSE_LN -DHIDDEN=256 -DEMBED=64 -DNUM_LAYERS=2 | 0.004c
 tiny-2L-s64 | -DUSE_LN -DHIDDEN=256 -DEMBED=64 -DNUM_LAYERS=2 -DSEQ_LEN=64 | 0.002
 tiny-2L-s128| -DUSE_LN -DHIDDEN=256 -DEMBED=64 -DNUM_LAYERS=2 -DSEQ_LEN=128 | 0.002
 small-2L    | -DUSE_LN -DHIDDEN=384 -DNUM_LAYERS=2            | 0.002
@@ -63,7 +64,16 @@ echo "$VARIANTS" | while IFS='|' read -r name flags lr; do
     # shellcheck disable=SC2086
     $CC $OPT $flags -DCKPT_EVERY=100 -DCKPT_PATH="\"$ck\"" -o "$bin" main.c -lm -pthread || { echo "build failed"; continue; }
     echo "== $name: training ${MINUTES:-60} min on $THREADS threads"
-    SLM_THREADS="$THREADS" SLM_LR="$lr" SLM_EPOCHS=100000000 stdbuf -oL \
+    decay=""; case "$lr" in *c) decay=cosine; lr="${lr%c}" ;; esac
+    # cosine needs a known run length: estimate it from a 60 s probe of this variant's speed
+    epochs=100000000
+    if [ -n "$decay" ]; then
+        SLM_THREADS="$THREADS" SLM_EPOCHS=100000000 stdbuf -oL timeout -s KILL 60 "$bin" --train "$TRAIN" > "$DIR/$name.probe" 2>&1
+        rm -f "$ck"
+        p=$(grep -o 'iter *[0-9]*' "$DIR/$name.probe" | tail -1 | grep -o '[0-9]*$')
+        epochs=$(( ${p:-1000} * SECS / 60 * 95 / 100 ))
+    fi
+    SLM_THREADS="$THREADS" SLM_LR="$lr" SLM_LR_DECAY="$decay" SLM_EPOCHS="$epochs" stdbuf -oL \
         timeout -s KILL "$SECS" "$bin" --train "$TRAIN" > "$DIR/$name.log" 2>&1
     steps=$(grep -o 'auto-saved checkpoint at iter [0-9]*' "$DIR/$name.log" | tail -1 | grep -o '[0-9]*$')
     score=$("$bin" --eval "$HELD" 2>/dev/null | grep -o 'loss/char = [0-9.]*' | grep -o '[0-9.]*$')

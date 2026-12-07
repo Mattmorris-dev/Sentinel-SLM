@@ -180,6 +180,9 @@ static double vgln[NUM_LAYERS][NGATE][HIDDEN];
 
 static long g_adam_t = 0;   /* Adam timestep, for bias correction */
 static double g_lr = LR;    /* effective learning rate (override via SLM_LR) */
+/* Optional cosine schedule over one training run (SLM_LR_DECAY=cosine): the
+ * rate glides from g_lr down to 10% of it, big steps first, fine steps last. */
+static long g_sched_pos = 0, g_sched_len = 0;
 static double g_wd = 0.0;   /* decoupled weight decay (AdamW); enable via SLM_WD */
 static int  g_defer_adam = 0;  /* when set, train_step computes grads but skips Adam
                                 * (used by quantization-aware training) */
@@ -464,6 +467,8 @@ static void apply_adam(void) {
     /* linear warmup for a fresh model (g_adam_t small); a resumed checkpoint
      * has a large g_adam_t, so it trains at full LR immediately. */
     double lr = (g_adam_t < WARMUP) ? g_lr * (double)g_adam_t / (double)WARMUP : g_lr;
+    if (g_sched_len > 0)
+        lr *= 0.1 + 0.9 * 0.5 * (1.0 + cos(3.14159265358979 * (double)g_sched_pos / (double)g_sched_len));
     adam(&Wemb[0][0], &dWemb[0][0], &mWemb[0][0], &vWemb[0][0], VOCAB * EMBED, bc1, bc2, lr);
     adam(&Why[0][0],  &dWhy[0][0],  &mWhy[0][0],  &vWhy[0][0],  VOCAB * HIDDEN, bc1, bc2, lr);
     double wd = g_wd;       /* decay applies to weight matrices only: biases and */
@@ -731,7 +736,10 @@ static void train(const char *data, int data_len, int iters, int verbose) {
     double ema = 0.0, corr = 1.0, smooth = 0.0;   /* bias-corrected running mean, ~100-iter window */
     int inputs[SEQ_LEN], targets[SEQ_LEN];
 
+    { const char *d = getenv("SLM_LR_DECAY");
+      g_sched_len = (d && strcmp(d, "cosine") == 0) ? iters : 0; }
     for (int it = 0; it < iters; it++) {
+        g_sched_pos = it;
         if (p + SEQ_LEN + 1 >= data_len) { p = 0; memset(hprev, 0, sizeof hprev); }
         for (int k = 0; k < SEQ_LEN; k++) {
             inputs[k]  = (unsigned char)data[p + k]     & (VOCAB - 1);
@@ -2498,6 +2506,7 @@ static void print_usage(const char *prog) {
 "  SLM_THREADS=N             CPU threads (default: every core; 1 = single-core;\n"
 "                            results are identical for any value)\n"
 "  SLM_LR=F                  override the base learning rate (default 0.002)\n"
+"  SLM_LR_DECAY=cosine       glide the rate from SLM_LR down to 10%% over each training run\n"
 "  SLM_WD=F                  AdamW weight decay for stronger generalization (default 0)\n"
 "  SLM_NO_AUTO=1             don't auto-spawn agents from task-looking input\n"
 "  SLM_NO_EXEC=1             agents PLAN ONLY — print commands, run nothing\n"
