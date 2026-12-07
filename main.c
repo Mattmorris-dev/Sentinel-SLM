@@ -88,14 +88,14 @@
  * still fits under the 2 GB static-data limit, so it builds with plain gcc
  * (no -mcmodel=large). Comfortable on a 4 GB+ machine; tight on exactly 2 GB.
  * With Adam each weight carries two moment estimates, so memory is ~32
- * bytes/param (weight + gradient + m + v, all double).
+ * bytes/param (weight + gradient + m + v, all double; 16 with -DUSE_FLOAT).
  *   Past ~58M params you cross 2 GB and must add -mcmodel=large (see 'make
  *   huge' for the 101M model). Lower HIDDEN if you want more RAM headroom.
  * RAM is not the wall; CPU is: training is O(NUM_LAYERS * HIDDEN^2 * SEQ_LEN)
  * per step (~4 billion mults/step here), so a real train at this size takes
  * hours on a Pi — train on a faster box and copy sentinel.bin, or run
  * overnight. Lower HIDDEN for faster iteration. To push past ~80M params,
- * switch double->float (halves RAM, speeds matmuls). VOCAB must stay a power
+ * build with -DUSE_FLOAT (halves RAM, speeds matmuls). VOCAB must stay a power
  * of two (the tokenizer masks with VOCAB-1). Dimension-generic otherwise. */
 
 /* Optional weight tying (-DTIE_WEIGHTS): reuse the input embedding as the
@@ -125,7 +125,26 @@
  *   -DUSE_LN        LayerNorm on the GRU gate pre-activations (faster/steadier
  *                   convergence; adds a learnable gain gln, reuses bg as beta).
  *   -DTIE_WEIGHTS   tie the output projection to the input embedding (needs
- *                   EMBED==HIDDEN). Both are gradient-checked (--gradcheck). */
+ *                   EMBED==HIDDEN). Both are gradient-checked (--gradcheck).
+ *   -DUSE_FLOAT     compute in 32-bit float instead of double: half the RAM
+ *                   and SIMD-friendly kernels (roughly 2x faster training).
+ *                   The checkpoint format is unchanged (tensors are still
+ *                   stored as doubles), so float and double builds load each
+ *                   other's checkpoints. --gradcheck needs a double build. */
+
+/* Scalar type of every model tensor, gradient, Adam moment and activation.
+ * Loss sums, the learning-rate schedule and the PRNG stay double. */
+#ifdef USE_FLOAT
+typedef float real;
+#define r_exp   expf
+#define r_tanh  tanhf
+#define r_sqrt  sqrtf
+#else
+typedef double real;
+#define r_exp   exp
+#define r_tanh  tanh
+#define r_sqrt  sqrt
+#endif
 
 /* ------------------------------------------------------------------ */
 /*  Parameters — a stacked GRU (gated recurrent unit) network.         */
@@ -140,42 +159,42 @@
 /* ------------------------------------------------------------------ */
 enum { GZ = 0, GR = 1, GN = 2, NGATE = 3 };       /* update / reset / candidate */
 
-static double Wemb[VOCAB][EMBED];                          /* embedding table */
-static double Wg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];     /* input  -> gate  */
-static double Ug  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];     /* hidden -> gate  */
-static double bg  [NUM_LAYERS][NGATE][HIDDEN];             /* gate bias       */
-static double Why [VOCAB][HIDDEN];                          /* hidden -> output*/
-static double by  [VOCAB];                                  /* output bias     */
+static real Wemb[VOCAB][EMBED];                          /* embedding table */
+static real Wg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];     /* input  -> gate  */
+static real Ug  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];     /* hidden -> gate  */
+static real bg  [NUM_LAYERS][NGATE][HIDDEN];             /* gate bias       */
+static real Why [VOCAB][HIDDEN];                          /* hidden -> output*/
+static real by  [VOCAB];                                  /* output bias     */
 
-static double dWemb[VOCAB][EMBED];
-static double dWg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];
-static double dUg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];
-static double dbg  [NUM_LAYERS][NGATE][HIDDEN];
-static double dWhy [VOCAB][HIDDEN];
-static double dby  [VOCAB];
+static real dWemb[VOCAB][EMBED];
+static real dWg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];
+static real dUg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];
+static real dbg  [NUM_LAYERS][NGATE][HIDDEN];
+static real dWhy [VOCAB][HIDDEN];
+static real dby  [VOCAB];
 
 /* Adam first-moment (m) and second-moment (v) estimates per weight. */
-static double mWemb[VOCAB][EMBED];
-static double mWg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];
-static double mUg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];
-static double mbg  [NUM_LAYERS][NGATE][HIDDEN];
-static double mWhy [VOCAB][HIDDEN];
-static double mby  [VOCAB];
+static real mWemb[VOCAB][EMBED];
+static real mWg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];
+static real mUg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];
+static real mbg  [NUM_LAYERS][NGATE][HIDDEN];
+static real mWhy [VOCAB][HIDDEN];
+static real mby  [VOCAB];
 
-static double vWemb[VOCAB][EMBED];
-static double vWg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];
-static double vUg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];
-static double vbg  [NUM_LAYERS][NGATE][HIDDEN];
-static double vWhy [VOCAB][HIDDEN];
-static double vby  [VOCAB];
+static real vWemb[VOCAB][EMBED];
+static real vWg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];
+static real vUg  [NUM_LAYERS][NGATE][HIDDEN][HIDDEN];
+static real vbg  [NUM_LAYERS][NGATE][HIDDEN];
+static real vWhy [VOCAB][HIDDEN];
+static real vby  [VOCAB];
 
 #ifdef USE_LN
 /* LayerNorm gain (gamma) per gate channel; the existing bg acts as the beta
  * (post-norm shift). Added when built with -DUSE_LN. */
-static double gln [NUM_LAYERS][NGATE][HIDDEN];
-static double dgln[NUM_LAYERS][NGATE][HIDDEN];
-static double mgln[NUM_LAYERS][NGATE][HIDDEN];
-static double vgln[NUM_LAYERS][NGATE][HIDDEN];
+static real gln [NUM_LAYERS][NGATE][HIDDEN];
+static real dgln[NUM_LAYERS][NGATE][HIDDEN];
+static real mgln[NUM_LAYERS][NGATE][HIDDEN];
+static real vgln[NUM_LAYERS][NGATE][HIDDEN];
 #endif
 
 static long g_adam_t = 0;   /* Adam timestep, for bias correction */
@@ -189,17 +208,17 @@ static int  g_defer_adam = 0;  /* when set, train_step computes grads but skips 
 
 /* Per-timestep activation cache used by backprop-through-time. */
 static int    g_in [SEQ_LEN];
-static double g_emb[SEQ_LEN][EMBED];
-static double g_h  [NUM_LAYERS][SEQ_LEN + 1][HIDDEN];  /* [l][0] = carried state */
-static double g_z  [NUM_LAYERS][SEQ_LEN][HIDDEN];      /* update gate           */
-static double g_r  [NUM_LAYERS][SEQ_LEN][HIDDEN];      /* reset  gate           */
-static double g_n  [NUM_LAYERS][SEQ_LEN][HIDDEN];      /* candidate state       */
-static double g_hr [NUM_LAYERS][SEQ_LEN][HIDDEN];      /* r (.) h_prev          */
-static double g_y  [SEQ_LEN][VOCAB];
-static double g_p  [SEQ_LEN][VOCAB];
+static real g_emb[SEQ_LEN][EMBED];
+static real g_h  [NUM_LAYERS][SEQ_LEN + 1][HIDDEN];  /* [l][0] = carried state */
+static real g_z  [NUM_LAYERS][SEQ_LEN][HIDDEN];      /* update gate           */
+static real g_r  [NUM_LAYERS][SEQ_LEN][HIDDEN];      /* reset  gate           */
+static real g_n  [NUM_LAYERS][SEQ_LEN][HIDDEN];      /* candidate state       */
+static real g_hr [NUM_LAYERS][SEQ_LEN][HIDDEN];      /* r (.) h_prev          */
+static real g_y  [SEQ_LEN][VOCAB];
+static real g_p  [SEQ_LEN][VOCAB];
 #ifdef USE_LN
-static double g_ln_nhat[NUM_LAYERS][NGATE][SEQ_LEN][HIDDEN];  /* normalized pre-act */
-static double g_ln_rstd[NUM_LAYERS][NGATE][SEQ_LEN];          /* 1/std per gate/step */
+static real g_ln_nhat[NUM_LAYERS][NGATE][SEQ_LEN][HIDDEN];  /* normalized pre-act */
+static real g_ln_rstd[NUM_LAYERS][NGATE][SEQ_LEN];          /* 1/std per gate/step */
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -304,51 +323,94 @@ static void parallel_for(int n, double work, range_fn fn, void *ctx) {
     pthread_mutex_unlock(&g_pool_mu);
 }
 
+/* The two inner kernels everything hot is built from: a dot product and
+ * y += a*x. The double build keeps the plain loops (sums added strictly in
+ * index order, exactly as before). The float build uses explicit SIMD
+ * vectors (GCC/Clang vector extension: SSE/NEON, or AVX when enabled)
+ * with several partial sums; the summation order is still fixed, so results
+ * remain identical for any thread count. */
+#ifdef USE_FLOAT
+/* VL float lanes per vector: one native register (8 with AVX, else 4 with
+ * SSE/NEON); wider generic vectors get split badly without the ISA. */
+#if defined(__AVX__)
+#define VL 8
+#else
+#define VL 4
+#endif
+typedef float vf __attribute__((vector_size(VL * sizeof(float))));
+/* same vector, but allowed at any float-aligned address (unaligned load/store) */
+typedef float vfu __attribute__((vector_size(VL * sizeof(float)), aligned(sizeof(float)), may_alias));
+#define VLD(v, p) ((v) = *(const vfu *)(p))
+#define VST(p, v) (*(vfu *)(p) = (v))
+static inline real dot(const real *a, const real *b, int n) {
+    vf s0 = {0}, s1 = {0}, s2 = {0}, s3 = {0}, x, y;
+    int j = 0;
+    for (; j + 4 * VL <= n; j += 4 * VL) {
+        VLD(x, a + j);          VLD(y, b + j);          s0 += x * y;
+        VLD(x, a + j + VL);     VLD(y, b + j + VL);     s1 += x * y;
+        VLD(x, a + j + 2 * VL); VLD(y, b + j + 2 * VL); s2 += x * y;
+        VLD(x, a + j + 3 * VL); VLD(y, b + j + 3 * VL); s3 += x * y;
+    }
+    for (; j + VL <= n; j += VL) { VLD(x, a + j); VLD(y, b + j); s0 += x * y; }
+    s0 += s1; s2 += s3; s0 += s2;
+    real acc = 0.0f;
+    for (int k = 0; k < VL; k++) acc += s0[k];
+    for (; j < n; j++) acc += a[j] * b[j];
+    return acc;
+}
+static inline void axpy(real *y, real a, const real *x, int n) {
+    vf va, vx, vy;
+    for (int k = 0; k < VL; k++) va[k] = a;
+    int j = 0;
+    for (; j + VL <= n; j += VL) { VLD(vx, x + j); VLD(vy, y + j); vy += va * vx; VST(y + j, vy); }
+    for (; j < n; j++) y[j] += a * x[j];
+}
+#else
+static inline real dot(const real *a, const real *b, int n) {
+    real acc = 0.0;
+    for (int j = 0; j < n; j++) acc += a[j] * b[j];
+    return acc;
+}
+static inline void axpy(real *y, real a, const real *x, int n) {
+    for (int j = 0; j < n; j++) y[j] += a * x[j];
+}
+#endif
+
 /* o1 = M1*v1 and (optionally) o2 = M2*v2, both rows x cols, in one pass. */
-typedef struct { double *o1; const double *m1, *v1; double *o2; const double *m2, *v2; int cols; } MatvecJob;
+typedef struct { real *o1; const real *m1, *v1; real *o2; const real *m2, *v2; int cols; } MatvecJob;
 static void matvec_rows(void *p, int lo, int hi) {
     const MatvecJob *jb = p;
     for (int i = lo; i < hi; i++) {
-        const double *row = jb->m1 + (size_t)i * jb->cols;
-        double acc = 0.0;
-        for (int j = 0; j < jb->cols; j++)
-            acc += row[j] * jb->v1[j];
-        jb->o1[i] = acc;
-        if (jb->m2) {
-            row = jb->m2 + (size_t)i * jb->cols;
-            acc = 0.0;
-            for (int j = 0; j < jb->cols; j++)
-                acc += row[j] * jb->v2[j];
-            jb->o2[i] = acc;
-        }
+        jb->o1[i] = dot(jb->m1 + (size_t)i * jb->cols, jb->v1, jb->cols);
+        if (jb->m2) jb->o2[i] = dot(jb->m2 + (size_t)i * jb->cols, jb->v2, jb->cols);
     }
 }
-static void matvec2(double *o1, const double *m1, const double *v1,
-                    double *o2, const double *m2, const double *v2, int rows, int cols) {
+static void matvec2(real *o1, const real *m1, const real *v1,
+                    real *o2, const real *m2, const real *v2, int rows, int cols) {
     MatvecJob jb = { o1, m1, v1, o2, m2, v2, cols };
     parallel_for(rows, (double)rows * cols * (m2 ? 2 : 1), matvec_rows, &jb);
 }
-static void matvec(double *out, const double *M, const double *v,
+static void matvec(real *out, const real *M, const real *v,
                    int rows, int cols) {
     matvec2(out, M, v, NULL, NULL, NULL, rows, cols);
 }
 
 /* Numerically stable softmax over n logits. */
-static void softmax(double *p, const double *x, int n) {
-    double mx = x[0];
+static void softmax(real *p, const real *x, int n) {
+    real mx = x[0];
     for (int i = 1; i < n; i++) if (x[i] > mx) mx = x[i];
-    double sum = 0.0;
-    for (int i = 0; i < n; i++) { p[i] = exp(x[i] - mx); sum += p[i]; }
-    double inv = 1.0 / sum;
+    real sum = 0.0;
+    for (int i = 0; i < n; i++) { p[i] = r_exp(x[i] - mx); sum += p[i]; }
+    real inv = (real)1 / sum;
     for (int i = 0; i < n; i++) p[i] *= inv;
 }
 
 /* Logistic sigmoid, used by the GRU update/reset gates.  Branch on sign so a
  * large-magnitude input never overflows exp() (avoids a spurious FP flag). */
-static double sigmoid(double x) {
-    if (x >= 0.0) return 1.0 / (1.0 + exp(-x));
-    double e = exp(x);
-    return e / (1.0 + e);
+static real sigmoid(real x) {
+    if (x >= 0) return (real)1 / ((real)1 + r_exp(-x));
+    real e = r_exp(x);
+    return e / ((real)1 + e);
 }
 
 /* ------------------------------------------------------------------ */
@@ -397,62 +459,92 @@ static void init_weights(void) {
 /* ------------------------------------------------------------------ */
 /* Adam update with bias correction.  bc1 = 1-B1^t, bc2 = 1-B2^t are passed in
  * so they're computed once per step, not once per weight. */
-typedef struct { double *p, *g, *m, *v; double bc1, bc2, lr; } AdamJob;
+typedef struct { real *p, *g, *m, *v; double bc1, bc2, lr; } AdamJob;
 static void adam_range(void *ctx, int lo, int hi);
-static void adam(double *p, double *g, double *m, double *v, int n,
+static void adam(real *p, real *g, real *m, real *v, int n,
                  double bc1, double bc2, double lr) {
     AdamJob jb = { p, g, m, v, bc1, bc2, lr };
     parallel_for(n, (double)n * 8, adam_range, &jb);
 }
 static void adam_range(void *ctx, int lo, int hi) {
     const AdamJob *jb = ctx;
-    double *p = jb->p, *g = jb->g, *m = jb->m, *v = jb->v;
-    double bc1 = jb->bc1, bc2 = jb->bc2, lr = jb->lr;
-    for (int i = lo; i < hi; i++) {
-        double grad = g[i];
-        if (grad >  CLIP) grad =  CLIP;
-        if (grad < -CLIP) grad = -CLIP;
-        m[i] = ADAM_B1 * m[i] + (1.0 - ADAM_B1) * grad;
-        v[i] = ADAM_B2 * v[i] + (1.0 - ADAM_B2) * grad * grad;
-        double mhat = m[i] / bc1;
-        double vhat = v[i] / bc2;
-        p[i] -= lr * mhat / (sqrt(vhat) + ADAM_EPS);
-        if (g_wd > 0.0) p[i] -= lr * g_wd * p[i];   /* AdamW decoupled weight decay */
+    real *restrict p = jb->p, *restrict m = jb->m, *restrict v = jb->v;
+    const real *restrict g = jb->g;
+    /* constants in the working precision, so the float build stays in float */
+    const real bc1 = (real)jb->bc1, bc2 = (real)jb->bc2, lr = (real)jb->lr, wd = (real)g_wd;
+    const real clip = (real)CLIP, eps = (real)ADAM_EPS;
+    const real b1 = (real)ADAM_B1, b1c = (real)(1.0 - ADAM_B1);
+    const real b2 = (real)ADAM_B2, b2c = (real)(1.0 - ADAM_B2);
+    int i = lo;
+#ifdef USE_FLOAT
+    /* SIMD body: per element the very same operations as the scalar loop
+     * below (only sqrt goes lane by lane), so results don't depend on where
+     * a thread's range starts. */
+    typedef int vi __attribute__((vector_size(sizeof(vf))));
+    vf vclip, vnclip, vb1, vb1c, vb2, vb2c, vbc1, vbc2, vlr, veps, vwd;
+    for (int k = 0; k < VL; k++) {
+        vclip[k] = clip; vnclip[k] = -clip; vb1[k] = b1; vb1c[k] = b1c; vb2[k] = b2;
+        vb2c[k] = b2c; vbc1[k] = bc1; vbc2[k] = bc2; vlr[k] = lr; veps[k] = eps; vwd[k] = wd;
+    }
+    for (; i + VL <= hi; i += VL) {
+        vf gr, mm, vv, pp, sq = { 0 };
+        VLD(gr, g + i);
+        vi hi_ = gr > vclip, lo_ = gr < vnclip;
+        gr = (vf)(((vi)gr & ~hi_) | ((vi)vclip & hi_));
+        gr = (vf)(((vi)gr & ~lo_) | ((vi)vnclip & lo_));
+        VLD(mm, m + i); mm = vb1 * mm + vb1c * gr; VST(m + i, mm);
+        VLD(vv, v + i); vv = vb2 * vv + vb2c * gr * gr; VST(v + i, vv);
+        vf mhat = mm / vbc1, vhat = vv / vbc2;
+        for (int k = 0; k < VL; k++) sq[k] = r_sqrt(vhat[k]);
+        VLD(pp, p + i);
+        pp -= vlr * mhat / (sq + veps);
+        if (wd > 0) pp -= vlr * vwd * pp;
+        VST(p + i, pp);
+    }
+#endif
+    for (; i < hi; i++) {
+        real grad = g[i];
+        if (grad >  clip) grad =  clip;
+        if (grad < -clip) grad = -clip;
+        m[i] = b1 * m[i] + b1c * grad;
+        v[i] = b2 * v[i] + b2c * grad * grad;
+        real mhat = m[i] / bc1;
+        real vhat = v[i] / bc2;
+        p[i] -= lr * mhat / (r_sqrt(vhat) + eps);
+        if (wd > 0) p[i] -= lr * wd * p[i];   /* AdamW decoupled weight decay */
     }
 }
 
 /* Backprop one GRU gate: accumulate dWg/dUg/dbg, add input grad into dxin,
  * and return the recurrent grad drec = Ug^T * d (gradient w.r.t. the gate's
  * recurrent input vector). */
-typedef struct { int l, gt; const double *d, *xin, *rec; double *dxin, *drec; } GateJob;
+typedef struct { int l, gt; const real *d, *xin, *rec; real *dxin, *drec; } GateJob;
 /* One thread's share: weight-grad rows [lo,hi) and input-grad columns [lo,hi).
  * The column sums walk the weight rows contiguously, but each sum still adds
  * its terms in row order i = 0..HIDDEN-1, as the plain column loop does. */
 static void gate_backward_range(void *ctx, int lo, int hi) {
     const GateJob *jb = ctx;
     int l = jb->l, gt = jb->gt;
-    const double *d = jb->d, *xin = jb->xin, *rec = jb->rec;
+    const real *d = jb->d, *xin = jb->xin, *rec = jb->rec;
     for (int i = lo; i < hi; i++) {
-        double di = d[i];
+        real di = d[i];
 #ifndef USE_LN
         dbg[l][gt][i] += di;        /* with LN the bias grad is handled post-norm */
 #endif
-        double *wr = &dWg[l][gt][i][0];
-        double *ur = &dUg[l][gt][i][0];
-        for (int j = 0; j < HIDDEN; j++) { wr[j] += di * xin[j]; ur[j] += di * rec[j]; }
+        axpy(&dWg[l][gt][i][0], di, xin, HIDDEN);
+        axpy(&dUg[l][gt][i][0], di, rec, HIDDEN);
     }
-    double sx[HIDDEN], sr[HIDDEN];
+    real sx[HIDDEN], sr[HIDDEN];
     for (int j = lo; j < hi; j++) { sx[j] = 0.0; sr[j] = 0.0; }
     for (int i = 0; i < HIDDEN; i++) {
-        double di = d[i];
-        const double *w = &Wg[l][gt][i][0];
-        const double *u = &Ug[l][gt][i][0];
-        for (int j = lo; j < hi; j++) { sx[j] += w[j] * di; sr[j] += u[j] * di; }
+        real di = d[i];
+        axpy(sx + lo, di, &Wg[l][gt][i][lo], hi - lo);
+        axpy(sr + lo, di, &Ug[l][gt][i][lo], hi - lo);
     }
     for (int j = lo; j < hi; j++) { jb->dxin[j] += sx[j]; jb->drec[j] = sr[j]; }
 }
-static void gate_backward(int l, int gt, const double *d, const double *xin,
-                          const double *rec, double *dxin, double *drec) {
+static void gate_backward(int l, int gt, const real *d, const real *xin,
+                          const real *rec, real *dxin, real *drec) {
     GateJob jb = { l, gt, d, xin, rec, dxin, drec };
     parallel_for(HIDDEN, 4.0 * HIDDEN * HIDDEN, gate_backward_range, &jb);
 }
@@ -493,8 +585,9 @@ static void apply_adam(void) {
 }
 
 #ifdef USE_LN
-/* LayerNorm over a HIDDEN vector. Fills nhat=(v-μ)/σ, returns rstd=1/σ. */
-static double ln_forward(const double *v, double *nhat) {
+/* LayerNorm over a HIDDEN vector. Fills nhat=(v-μ)/σ, returns rstd=1/σ.
+ * The O(HIDDEN) mean/variance sums stay double in every build (cheap). */
+static real ln_forward(const real *v, real *nhat) {
     double mu = 0.0;
     for (int i = 0; i < HIDDEN; i++) mu += v[i];
     mu /= HIDDEN;
@@ -502,11 +595,11 @@ static double ln_forward(const double *v, double *nhat) {
     for (int i = 0; i < HIDDEN; i++) { double d = v[i] - mu; var += d * d; }
     var /= HIDDEN;
     double rstd = 1.0 / sqrt(var + 1e-5);
-    for (int i = 0; i < HIDDEN; i++) nhat[i] = (v[i] - mu) * rstd;
-    return rstd;
+    for (int i = 0; i < HIDDEN; i++) nhat[i] = (real)((v[i] - mu) * rstd);
+    return (real)rstd;
 }
 /* LayerNorm backward: given dnhat and cached nhat/rstd, fill dv (grad wrt v). */
-static void ln_backward(const double *dnhat, const double *nhat, double rstd, double *dv) {
+static void ln_backward(const real *dnhat, const real *nhat, real rstd, real *dv) {
     double m1 = 0.0, m2 = 0.0;
     for (int i = 0; i < HIDDEN; i++) { m1 += dnhat[i]; m2 += dnhat[i] * nhat[i]; }
     m1 /= HIDDEN; m2 /= HIDDEN;
@@ -514,9 +607,9 @@ static void ln_backward(const double *dnhat, const double *nhat, double rstd, do
 }
 /* Turn d_a (grad wrt the post-norm activation a=γ⊙nhat+β) into dpre (grad wrt
  * the pre-norm vector), accumulating the β (bg) and γ (gln) gradients. */
-static void ln_gate_back(int l, int gt, int t, const double *da, double *dpre) {
-    double dnhat[HIDDEN];
-    const double *nhat = g_ln_nhat[l][gt][t];
+static void ln_gate_back(int l, int gt, int t, const real *da, real *dpre) {
+    real dnhat[HIDDEN];
+    const real *nhat = g_ln_nhat[l][gt][t];
     for (int i = 0; i < HIDDEN; i++) {
         dbg[l][gt][i]  += da[i];
         dgln[l][gt][i] += da[i] * nhat[i];
@@ -528,35 +621,36 @@ static void ln_gate_back(int l, int gt, int t, const double *da, double *dpre) {
 
 /* Output-layer backward for hidden columns [lo,hi): the weight-grad columns
  * and dh += W^T dy (summed in vocab order i = 0..VOCAB-1, as before). */
-typedef struct { const double *dy, *top; double *dh; } OutJob;
+typedef struct { const real *dy, *top; real *dh; } OutJob;
 static void out_backward_range(void *ctx, int lo, int hi) {
     const OutJob *jb = ctx;
-    double s[HIDDEN];
+    real s[HIDDEN];
     for (int j = lo; j < hi; j++) s[j] = 0.0;
     for (int i = 0; i < VOCAB; i++) {
-        double dyi = jb->dy[i];
+        real dyi = jb->dy[i];
 #ifdef TIE_WEIGHTS
-        double *wr = &dWemb[i][0];   /* output grad flows into the embedding */
-        const double *w = &Wemb[i][0];
+        real *wr = &dWemb[i][0];   /* output grad flows into the embedding */
+        const real *w = &Wemb[i][0];
 #else
-        double *wr = &dWhy[i][0];
-        const double *w = &Why[i][0];
+        real *wr = &dWhy[i][0];
+        const real *w = &Why[i][0];
 #endif
-        for (int j = lo; j < hi; j++) { wr[j] += dyi * jb->top[j]; s[j] += w[j] * dyi; }
+        axpy(wr + lo, dyi, jb->top + lo, hi - lo);
+        axpy(s + lo, dyi, w + lo, hi - lo);
     }
     for (int j = lo; j < hi; j++) jb->dh[j] += s[j];
 }
 
 static double train_step(const int *inputs, const int *targets,
-                         double hprev[NUM_LAYERS][HIDDEN]) {
+                         real hprev[NUM_LAYERS][HIDDEN]) {
     /* ---- forward ---- */
     for (int l = 0; l < NUM_LAYERS; l++)
         for (int i = 0; i < HIDDEN; i++) g_h[l][0][i] = hprev[l][i];
 
     double loss = 0.0;
-    double xin[HIDDEN], wx[HIDDEN], uh[HIDDEN];
+    real xin[HIDDEN], wx[HIDDEN], uh[HIDDEN];
 #ifdef USE_LN
-    double pre[HIDDEN];
+    real pre[HIDDEN];
 #endif
     for (int t = 0; t < SEQ_LEN; t++) {
         int tok = inputs[t];
@@ -564,7 +658,7 @@ static double train_step(const int *inputs, const int *targets,
         for (int j = 0; j < EMBED; j++) g_emb[t][j] = Wemb[tok][j];
 
         for (int l = 0; l < NUM_LAYERS; l++) {
-            const double *hp = g_h[l][t];
+            const real *hp = g_h[l][t];
             if (l == 0) {
                 for (int j = 0; j < EMBED;  j++) xin[j] = g_emb[t][j];
                 for (int j = EMBED; j < HIDDEN; j++) xin[j] = 0.0;
@@ -600,10 +694,10 @@ static double train_step(const int *inputs, const int *targets,
             for (int i = 0; i < HIDDEN; i++) pre[i] = wx[i] + uh[i];
             g_ln_rstd[l][GN][t] = ln_forward(pre, g_ln_nhat[l][GN][t]);
             for (int i = 0; i < HIDDEN; i++)
-                g_n[l][t][i] = tanh(gln[l][GN][i] * g_ln_nhat[l][GN][t][i] + bg[l][GN][i]);
+                g_n[l][t][i] = r_tanh(gln[l][GN][i] * g_ln_nhat[l][GN][t][i] + bg[l][GN][i]);
 #else
             for (int i = 0; i < HIDDEN; i++)
-                g_n[l][t][i] = tanh(wx[i] + uh[i] + bg[l][GN][i]);
+                g_n[l][t][i] = r_tanh(wx[i] + uh[i] + bg[l][GN][i]);
 #endif
             /* new hidden: h = (1 - z) (.) n + z (.) h_prev */
             for (int i = 0; i < HIDDEN; i++)
@@ -628,30 +722,30 @@ static double train_step(const int *inputs, const int *targets,
     memset(dgln, 0, sizeof dgln);
 #endif
 
-    double dh_next[NUM_LAYERS][HIDDEN];
+    real dh_next[NUM_LAYERS][HIDDEN];
     memset(dh_next, 0, sizeof dh_next);
 
     for (int t = SEQ_LEN - 1; t >= 0; t--) {
-        double dy[VOCAB];
+        real dy[VOCAB];
         for (int i = 0; i < VOCAB; i++) dy[i] = g_p[t][i];
         dy[targets[t]] -= 1.0;
 
-        const double *top = g_h[NUM_LAYERS - 1][t + 1];
+        const real *top = g_h[NUM_LAYERS - 1][t + 1];
         for (int i = 0; i < VOCAB; i++) dby[i] += dy[i];
 
-        double dhtot[NUM_LAYERS][HIDDEN];
+        real dhtot[NUM_LAYERS][HIDDEN];
         for (int l = 0; l < NUM_LAYERS; l++)
             for (int i = 0; i < HIDDEN; i++) dhtot[l][i] = dh_next[l][i];
         OutJob oj = { dy, top, dhtot[NUM_LAYERS - 1] };
         parallel_for(HIDDEN, 2.0 * VOCAB * HIDDEN, out_backward_range, &oj);
 
         for (int l = NUM_LAYERS - 1; l >= 0; l--) {
-            const double *hp = g_h[l][t];
-            const double *z  = g_z[l][t];
-            const double *r  = g_r[l][t];
-            const double *nn = g_n[l][t];
-            const double *hr = g_hr[l][t];
-            double *dh = dhtot[l];
+            const real *hp = g_h[l][t];
+            const real *z  = g_z[l][t];
+            const real *r  = g_r[l][t];
+            const real *nn = g_n[l][t];
+            const real *hr = g_hr[l][t];
+            real *dh = dhtot[l];
 
             if (l == 0) {
                 for (int j = 0; j < EMBED;  j++) xin[j] = g_emb[t][j];
@@ -660,11 +754,11 @@ static double train_step(const int *inputs, const int *targets,
                 for (int j = 0; j < HIDDEN; j++) xin[j] = g_h[l - 1][t + 1][j];
             }
 
-            double dn[HIDDEN], dz[HIDDEN], dhp[HIDDEN];
-            double dan[HIDDEN], daz[HIDDEN], dar[HIDDEN], dr[HIDDEN];
-            double dxin[HIDDEN], drec[HIDDEN];
+            real dn[HIDDEN], dz[HIDDEN], dhp[HIDDEN];
+            real dan[HIDDEN], daz[HIDDEN], dar[HIDDEN], dr[HIDDEN];
+            real dxin[HIDDEN], drec[HIDDEN];
 #ifdef USE_LN
-            double dpre[HIDDEN];
+            real dpre[HIDDEN];
 #endif
             for (int i = 0; i < HIDDEN; i++) {
                 dn[i]   = dh[i] * (1.0 - z[i]);
@@ -730,7 +824,7 @@ static int save_model(const char *path);    /* defined below; used for auto-save
 
 static void train(const char *data, int data_len, int iters, int verbose) {
     if (data_len < SEQ_LEN + 1) return;
-    double hprev[NUM_LAYERS][HIDDEN];
+    real hprev[NUM_LAYERS][HIDDEN];
     memset(hprev, 0, sizeof hprev);
     int p = 0;
     double ema = 0.0, corr = 1.0, smooth = 0.0;   /* bias-corrected running mean, ~100-iter window */
@@ -764,10 +858,12 @@ static void train(const char *data, int data_len, int iters, int verbose) {
 /*  Numerical gradient check — verify backprop against finite diffs.    */
 /*  Proves the hand-written gradients (and any new ones: tying, LN) are */
 /*  correct. Build tiny (e.g. HIDDEN=16 EMBED=8) and run --gradcheck.   */
+/*  Double builds only: float finite differences at eps=1e-5 are noise. */
 /* ------------------------------------------------------------------ */
+#ifndef USE_FLOAT
 static double forward_loss(const int *inputs, const int *targets,
-                           double hprev0[NUM_LAYERS][HIDDEN]) {
-    double hp[NUM_LAYERS][HIDDEN];
+                           real hprev0[NUM_LAYERS][HIDDEN]) {
+    real hp[NUM_LAYERS][HIDDEN];
     memcpy(hp, hprev0, sizeof hp);
     g_defer_adam = 1;
     double L = train_step(inputs, targets, hp);   /* no weight update */
@@ -784,17 +880,17 @@ static void gradcheck(void) {
         inputs[k]  = (unsigned char)seed[k]     & (VOCAB - 1);
         targets[k] = (unsigned char)seed[k + 1] & (VOCAB - 1);
     }
-    double hprev0[NUM_LAYERS][HIDDEN];
+    real hprev0[NUM_LAYERS][HIDDEN];
     memset(hprev0, 0, sizeof hprev0);
 
     /* analytic gradients from one backward pass */
-    double hp[NUM_LAYERS][HIDDEN];
+    real hp[NUM_LAYERS][HIDDEN];
     memcpy(hp, hprev0, sizeof hp);
     g_defer_adam = 1;
     train_step(inputs, targets, hp);
     g_defer_adam = 0;
 
-    struct { double *w; double g; const char *name; } probes[] = {
+    struct { real *w; double g; const char *name; } probes[] = {
         { &Wg[0][GZ][0][0], dWg[0][GZ][0][0], "Wg[0][GZ][0][0]" },
         { &Wg[0][GN][1][2], dWg[0][GN][1][2], "Wg[0][GN][1][2]" },
         { &Ug[0][GR][2][1], dUg[0][GR][2][1], "Ug[0][GR][2][1]" },
@@ -812,7 +908,7 @@ static void gradcheck(void) {
     int fail = 0;
     printf("gradcheck (eps=%.0e):\n", eps);
     for (int i = 0; i < np; i++) {
-        double *w = probes[i].w, orig = *w, a = probes[i].g;
+        real *w = probes[i].w, orig = *w, a = probes[i].g;
         *w = orig + eps; double Lp = forward_loss(inputs, targets, hprev0);
         *w = orig - eps; double Lm = forward_loss(inputs, targets, hprev0);
         *w = orig;
@@ -828,6 +924,7 @@ static void gradcheck(void) {
     }
     printf("gradcheck  ->  %s\n", fail ? "FAIL" : "PASS");
 }
+#endif /* !USE_FLOAT */
 
 /* ------------------------------------------------------------------ */
 /*  Generate text by sampling the model character by character.        */
@@ -847,12 +944,12 @@ static double rnn_run(int seed, int n, const unsigned char *force) {
     double nll = 0.0;
     int plen = (!force && g_prime) ? (int)strlen(g_prime) : 0;
     size_t olen = 0;
-    double h[NUM_LAYERS][HIDDEN], hnew[NUM_LAYERS][HIDDEN];
+    real h[NUM_LAYERS][HIDDEN], hnew[NUM_LAYERS][HIDDEN];
     memset(h, 0, sizeof h);
-    double xin[HIDDEN], wx[HIDDEN], uh[HIDDEN], hr[HIDDEN];
-    double z[HIDDEN], rr[HIDDEN], nn[HIDDEN], emb[EMBED], y[VOCAB], p[VOCAB];
+    real xin[HIDDEN], wx[HIDDEN], uh[HIDDEN], hr[HIDDEN];
+    real z[HIDDEN], rr[HIDDEN], nn[HIDDEN], emb[EMBED], y[VOCAB], p[VOCAB];
 #ifdef USE_LN
-    double pre[HIDDEN], nh[HIDDEN];
+    real pre[HIDDEN], nh[HIDDEN];
 #endif
     int tok = (force ? force[0] : plen ? (unsigned char)g_prime[0] : seed) & (VOCAB - 1);
     if (plen) n += plen - 1;
@@ -860,7 +957,7 @@ static double rnn_run(int seed, int n, const unsigned char *force) {
     for (int step = 0; step < n; step++) {
         for (int j = 0; j < EMBED; j++) emb[j] = Wemb[tok][j];
         for (int l = 0; l < NUM_LAYERS; l++) {
-            const double *hp = h[l];
+            const real *hp = h[l];
             if (l == 0) {
                 for (int j = 0; j < EMBED;  j++) xin[j] = emb[j];
                 for (int j = EMBED; j < HIDDEN; j++) xin[j] = 0.0;
@@ -888,9 +985,9 @@ static double rnn_run(int seed, int n, const unsigned char *force) {
 #ifdef USE_LN
             for (int i = 0; i < HIDDEN; i++) pre[i] = wx[i] + uh[i];
             ln_forward(pre, nh);
-            for (int i = 0; i < HIDDEN; i++) nn[i] = tanh(gln[l][GN][i] * nh[i] + bg[l][GN][i]);
+            for (int i = 0; i < HIDDEN; i++) nn[i] = r_tanh(gln[l][GN][i] * nh[i] + bg[l][GN][i]);
 #else
-            for (int i = 0; i < HIDDEN; i++) nn[i] = tanh(wx[i] + uh[i] + bg[l][GN][i]);
+            for (int i = 0; i < HIDDEN; i++) nn[i] = r_tanh(wx[i] + uh[i] + bg[l][GN][i]);
 #endif
             for (int i = 0; i < HIDDEN; i++)
                 hnew[l][i] = (1.0 - z[i]) * nn[i] + z[i] * hp[i];
@@ -964,11 +1061,13 @@ static void chat_reply(const char *prompt, char *out, size_t outsz, int maxn) {
 /*  we fall back to a fresh initialisation rather than load garbage.    */
 /* ------------------------------------------------------------------ */
 /* Every tensor in the checkpoint, in file order (after the 24-byte header,
- * before the Adam step counter). */
-typedef struct { void *p; size_t n; } CkptBlob;
+ * before the Adam step counter). n counts elements. On disk every element is
+ * an 8-byte double whatever `real` is, so float and double builds share one
+ * format. */
+typedef struct { real *p; size_t n; } CkptBlob;
 static int ckpt_blobs(CkptBlob *b) {
     int k = 0;
-#define BLOB(a) (b[k].p = (a), b[k].n = sizeof (a), k++)
+#define BLOB(a) (b[k].p = (real *)(a), b[k].n = sizeof (a) / sizeof(real), k++)
     BLOB(Wemb);  BLOB(Wg);  BLOB(Ug);  BLOB(bg);  BLOB(Why);  BLOB(by);
     BLOB(mWemb); BLOB(mWg); BLOB(mUg); BLOB(mbg); BLOB(mWhy); BLOB(mby);
     BLOB(vWemb); BLOB(vWg); BLOB(vUg); BLOB(vbg); BLOB(vWhy); BLOB(vby);
@@ -979,6 +1078,37 @@ static int ckpt_blobs(CkptBlob *b) {
     return k;
 }
 #define CKPT_MAX_BLOBS 24
+
+/* Write / read n tensor elements as doubles. The float build converts through
+ * a small stack buffer, chunk by chunk, so no large temporary is needed. */
+static int ckpt_write(FILE *f, const real *p, size_t n) {
+#ifdef USE_FLOAT
+    double buf[4096];
+    while (n > 0) {
+        size_t k = n < 4096 ? n : 4096;
+        for (size_t i = 0; i < k; i++) buf[i] = p[i];
+        if (fwrite(buf, sizeof(double), k, f) != k) return 0;
+        p += k; n -= k;
+    }
+    return 1;
+#else
+    return fwrite(p, n * sizeof(double), 1, f) == 1;
+#endif
+}
+static int ckpt_read(FILE *f, real *p, size_t n) {
+#ifdef USE_FLOAT
+    double buf[4096];
+    while (n > 0) {
+        size_t k = n < 4096 ? n : 4096;
+        if (fread(buf, sizeof(double), k, f) != k) return 0;
+        for (size_t i = 0; i < k; i++) p[i] = (real)buf[i];
+        p += k; n -= k;
+    }
+    return 1;
+#else
+    return fread(p, n * sizeof(double), 1, f) == 1;
+#endif
+}
 
 /* Written to "<path>.tmp" and renamed into place only once every byte is on
  * disk, so a crash or a full disk mid-save can't destroy the last good
@@ -993,7 +1123,7 @@ static int save_model(const char *path) {
     int nb = ckpt_blobs(b);
     int64_t step = g_adam_t;
     int ok = fwrite(hdr, sizeof(unsigned), 6, f) == 6;
-    for (int i = 0; i < nb && ok; i++) ok = fwrite(b[i].p, b[i].n, 1, f) == 1;
+    for (int i = 0; i < nb && ok; i++) ok = ckpt_write(f, b[i].p, b[i].n);
     ok = ok && fwrite(&step, sizeof step, 1, f) == 1;
     ok = (fclose(f) == 0) && ok;
     if (ok && rename(tmp, path) != 0) ok = 0;
@@ -1015,7 +1145,7 @@ static int load_model(const char *path) {
     CkptBlob b[CKPT_MAX_BLOBS];
     int nb = ckpt_blobs(b);
     long long want = 6 * (long long)sizeof(unsigned);
-    for (int i = 0; i < nb; i++) want += (long long)b[i].n;
+    for (int i = 0; i < nb; i++) want += (long long)(b[i].n * sizeof(double));
 
     const char *why = NULL;
     unsigned hdr[6];
@@ -1035,7 +1165,7 @@ static int load_model(const char *path) {
                 VOCAB, EMBED, HIDDEN, NUM_LAYERS);
     if (!why) {
         int ok = 1;
-        for (int i = 0; i < nb && ok; i++) ok = fread(b[i].p, b[i].n, 1, f) == 1;
+        for (int i = 0; i < nb && ok; i++) ok = ckpt_read(f, b[i].p, b[i].n);
         int64_t step = 0;
         if (ok && (long long)st.st_size == want + 8) ok = fread(&step, 8, 1, f) == 1;
         else if (ok) { int32_t s32 = 0; ok = fread(&s32, 4, 1, f) == 1; step = s32; }
@@ -1079,12 +1209,12 @@ static int load_model(const char *path) {
 #endif
 
 /* Write one row-major tensor (rows x cols) to f, quantized per row. */
-static int quant_write_tensor(FILE *f, const double *M, int rows, int cols, int qmode) {
+static int quant_write_tensor(FILE *f, const real *M, int rows, int cols, int qmode) {
     signed char   *q8 = (qmode == 8) ? malloc((size_t)cols)         : NULL;
     unsigned char *q1 = (qmode == 1) ? malloc(((size_t)cols + 7) / 8) : NULL;
     if ((qmode == 8 && !q8) || (qmode == 1 && !q1)) { free(q8); free(q1); return 0; }
     for (int i = 0; i < rows; i++) {
-        const double *row = M + (size_t)i * cols;
+        const real *row = M + (size_t)i * cols;
         if (qmode == 8) {
             double mx = 0.0;
             for (int j = 0; j < cols; j++) { double a = fabs(row[j]); if (a > mx) mx = a; }
@@ -1114,13 +1244,13 @@ static int quant_write_tensor(FILE *f, const double *M, int rows, int cols, int 
 }
 
 /* Read one quantized tensor back, dequantizing into the double array M. */
-static int quant_read_tensor(FILE *f, double *M, int rows, int cols, int qmode) {
+static int quant_read_tensor(FILE *f, real *M, int rows, int cols, int qmode) {
     signed char   *q8 = (qmode == 8) ? malloc((size_t)cols)         : NULL;
     unsigned char *q1 = (qmode == 1) ? malloc(((size_t)cols + 7) / 8) : NULL;
     if ((qmode == 8 && !q8) || (qmode == 1 && !q1)) { free(q8); free(q1); return 0; }
     int ok = 1;
     for (int i = 0; i < rows && ok; i++) {
-        double *row = M + (size_t)i * cols;
+        real *row = M + (size_t)i * cols;
         if (qmode == 8) {
             float scale;
             ok &= fread(&scale, sizeof scale, 1, f) == 1;
@@ -1140,10 +1270,10 @@ static int quant_read_tensor(FILE *f, double *M, int rows, int cols, int qmode) 
 }
 
 /* Small full-precision tensors (biases) are stored as float32. */
-static void f32_write(FILE *f, const double *a, int n) {
+static void f32_write(FILE *f, const real *a, int n) {
     for (int i = 0; i < n; i++) { float v = (float)a[i]; fwrite(&v, sizeof v, 1, f); }
 }
-static int f32_read(FILE *f, double *a, int n) {
+static int f32_read(FILE *f, real *a, int n) {
     int ok = 1;
     for (int i = 0; i < n; i++) { float v; ok &= fread(&v, sizeof v, 1, f) == 1; a[i] = v; }
     return ok;
@@ -1243,9 +1373,9 @@ static int load_quant(const char *path) {
 /* In-place "fake quantize": round each row to the target precision and
  * immediately expand back to double (quantize->dequantize), so the forward
  * pass uses exactly the values the deployed model will. */
-static void fake_quant_tensor(double *M, int rows, int cols, int qmode) {
+static void fake_quant_tensor(real *M, int rows, int cols, int qmode) {
     for (int i = 0; i < rows; i++) {
-        double *row = M + (size_t)i * cols;
+        real *row = M + (size_t)i * cols;
         if (qmode == 8) {
             double mx = 0.0;
             for (int j = 0; j < cols; j++) { double a = fabs(row[j]); if (a > mx) mx = a; }
@@ -1279,8 +1409,8 @@ static void fake_quant_all(int qmode) {
 /* One QAT step: back up latent weights, fake-quantize in place, run
  * forward+backward (grads only), restore latent, then Adam-update the latent
  * weights with the straight-through gradients. */
-static double qat_step(const int *in, const int *tg, double hprev[NUM_LAYERS][HIDDEN],
-                       int qmode, double *sWemb, double *sWg, double *sUg, double *sWhy) {
+static double qat_step(const int *in, const int *tg, real hprev[NUM_LAYERS][HIDDEN],
+                       int qmode, real *sWemb, real *sWg, real *sUg, real *sWhy) {
     memcpy(sWemb, Wemb, sizeof Wemb); memcpy(sWg, Wg, sizeof Wg);
     memcpy(sUg,   Ug,   sizeof Ug);   memcpy(sWhy, Why, sizeof Why);
     fake_quant_all(qmode);                       /* globals -> effective (quantized) */
@@ -1297,13 +1427,13 @@ static double qat_step(const int *in, const int *tg, double hprev[NUM_LAYERS][HI
  * is heap-allocated, so it never counts against the 2 GB static-data limit. */
 static void qat_train(const char *data, int data_len, int iters, int qmode) {
     if (data_len < SEQ_LEN + 1) { fprintf(stderr, "QAT: corpus too small\n"); return; }
-    double *sWemb = malloc(sizeof Wemb), *sWg = malloc(sizeof Wg);
-    double *sUg   = malloc(sizeof Ug),   *sWhy = malloc(sizeof Why);
+    real *sWemb = malloc(sizeof Wemb), *sWg = malloc(sizeof Wg);
+    real *sUg   = malloc(sizeof Ug),   *sWhy = malloc(sizeof Why);
     if (!sWemb || !sWg || !sUg || !sWhy) {
         fprintf(stderr, "QAT: out of memory for shadow weights\n");
         free(sWemb); free(sWg); free(sUg); free(sWhy); return;
     }
-    double hprev[NUM_LAYERS][HIDDEN];
+    real hprev[NUM_LAYERS][HIDDEN];
     memset(hprev, 0, sizeof hprev);
     int p = 0, inputs[SEQ_LEN], targets[SEQ_LEN];
     double ema = 0.0, corr = 1.0, smooth = 0.0;   /* bias-corrected running mean, ~100-iter window */
@@ -2596,7 +2726,14 @@ int main(int argc, char **argv) {
     srand(1234567u);
     init_weights();
 
+#ifdef USE_FLOAT
+    if (argc >= 2 && strcmp(argv[1], "--gradcheck") == 0) {
+        fprintf(stderr, "--gradcheck needs a double build (rebuild without -DUSE_FLOAT)\n");
+        return 2;
+    }
+#else
     if (argc >= 2 && strcmp(argv[1], "--gradcheck") == 0) { gradcheck(); return 0; }
+#endif
 
     /* ---- quantized export (non-destructive) and quantized-sample verify ---- */
     if (argc >= 3 && strcmp(argv[1], "--quantize") == 0) {
@@ -2817,7 +2954,7 @@ int main(int argc, char **argv) {
 
     char line[4096];
     int spawned = 0;
-    double hprev[NUM_LAYERS][HIDDEN];
+    real hprev[NUM_LAYERS][HIDDEN];
     memset(hprev, 0, sizeof hprev);
 
     while (fgets(line, sizeof line, stdin)) {
