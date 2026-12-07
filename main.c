@@ -1591,7 +1591,8 @@ static void extract_keywords(const char *task, char *out, size_t outsz) {
         "show","find","that","this","with","from","what","which","your","you",
         "might","right","there","here","about","please","could","would","some",
         "look","give","tell","need","want","have","does","into","them","they",
-        "cve","cves","vuln","vulnerability","vulnerabilities", NULL };
+        "cve","cves","vuln","vulnerability","vulnerabilities","lookup","search",
+        "the","and","for","are","how","any","all","get","new","latest", NULL };
     char tok[64];
     size_t oi = 0; int first = 1;
     const char *p = task;
@@ -1601,7 +1602,7 @@ static void extract_keywords(const char *task, char *out, size_t outsz) {
         while (*p && isalnum((unsigned char)*p) && ti < sizeof tok - 1)
             tok[ti++] = (char)tolower((unsigned char)*p++);
         tok[ti] = '\0';
-        if (ti < 4) continue;
+        if (ti < 3) continue;
         int skip = 0;
         for (int i = 0; stop[i]; i++) if (strcmp(tok, stop[i]) == 0) { skip = 1; break; }
         if (skip) continue;
@@ -1676,6 +1677,30 @@ static int build_command(const char *task, char *cmd, size_t cmdsz,
             "  echo \"[online] fetching $id live from the internet...\"; "
             "  curl -s --max-time 12 \"https://raw.githubusercontent.com/trickest/cve/main/$yr/$id.md\""
             "  | sed -n '1,18p'; echo; fi; "
+            /* exact CVE entry from the structured corpus (cve2txt.py /
+             * train-cve.sh): the exploit-annotated set first, then all CVEs */
+            "if [ -n '%s' ] && ls corpus/cve_*/*.txt >/dev/null 2>&1; then "
+            "  e=$(awk -v id='%s' 'BEGIN{RS=\"\"} $1==id {print; exit}' "
+            "      corpus/cve_exploited/*.txt corpus/cve_all/*.txt 2>/dev/null); "
+            "  if [ -n \"$e\" ]; then echo \"[retrieval agent] exact entry:\"; echo \"$e\"; exit 0; fi; "
+            "fi; "
+            /* keyword search over structured CVE entries (whole entries, not file heads) */
+            "if [ '%s' = cve ] && [ -n \"$SLM_KW\" ] && ls corpus/cve_*/*.txt >/dev/null 2>&1; then "
+            /* every keyword must appear (command words ignored). Pass 1: the
+             * exploit-annotated sets, newest 3 matches by date. Pass 2 (only if
+             * none): all CVEs, newest years first, first 3 matches. */
+            "  aw='BEGIN{RS=\"\"; n=split(tolower(kw), w, \"|\"); "
+            "      split(\"what is the for in of on\", sw, \" \"); for (i in sw) stop[sw[i]]=1; "
+            "      k=0; for (i=1;i<=n;i++) if (w[i]!=\"\" && !(w[i] in stop)) m[++k]=w[i]} "
+            "      function hit(t, i) { t=tolower(t); for (i=1;i<=k;i++) if (index(t, m[i])==0) return 0; return k>0 }'; "
+            "  e=$(awk -v kw=\"$SLM_KW\" \"$aw\"' hit($0) { d=\"\"; if (match($0, /[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/)) d=substr($0, RSTART, 10); "
+            "      for (j=1;j<=3;j++) if (d > bd[j]) { for (q=3;q>j;q--) { bd[q]=bd[q-1]; be[q]=be[q-1] } bd[j]=d; be[j]=$0; break } } "
+            "      END { for (j=1;j<=3;j++) if (be[j]!=\"\") print be[j] \"\\n\" }' "
+            "      corpus/cve_exploited/*.txt 2>/dev/null); "
+            "  [ -z \"$e\" ] && e=$(awk -v kw=\"$SLM_KW\" \"$aw\"' hit($0) { print; print \"\"; if (++c >= 3) exit }' "
+            "      $(ls -r corpus/cve_all/*.txt) 2>/dev/null); "
+            "  if [ -n \"$e\" ]; then echo \"[retrieval agent] matching CVEs for: $SLM_KW\"; echo \"$e\"; exit 0; fi; "
+            "fi; "
             /* local corpus retrieval (works fully offline) */
             "dir=corpus; [ -d \"$dir\" ] || dir=.; topic=%s; "
             "echo \"[retrieval agent] topic=$topic  searching $dir for: $SLM_KW\"; "
@@ -1688,7 +1713,7 @@ static int build_command(const char *task, char *cmd, size_t cmdsz,
             "else for f in $hits; do echo \"=== $f ===\"; "
             "grep -v -E '^!\\[|^[[:space:]]*$' \"$f\" 2>/dev/null | sed -n '1,8p'; "
             "echo; done; fi",
-            cve_id, cve_id, topic);
+            cve_id, cve_id, cve_id, cve_id, topic, topic);
         return 0;  /* cyber specialism */
     }
 
@@ -1900,7 +1925,7 @@ static int run_agent(int tier, const char *task) {
     int terse = getenv("SLM_AGENT_TERSE") != NULL;   /* compact output for big fan-outs */
     int plan_only = getenv("SLM_NO_EXEC") != NULL;
     const char *kinds[] = { "CYBERSECURITY", "CODING", "GENERAL" };
-    char cmd[2048], tmpdir[64];
+    char cmd[4096], tmpdir[64];
     int kind = build_command(task, cmd, sizeof cmd, tmpdir, sizeof tmpdir, plan_only);
     if (kind < 0 || kind > 2) kind = 2;
 
@@ -2003,7 +2028,7 @@ static size_t run_task_capture(const char *task, char *out, size_t outsz) {
     out[0] = '\0';
     int tier = estimate_difficulty(task);
     int plan_only = getenv("SLM_NO_EXEC") != NULL;
-    char cmd[2048], tmpdir[64], head[96];
+    char cmd[4096], tmpdir[64], head[96];
     int kind = build_command(task, cmd, sizeof cmd, tmpdir, sizeof tmpdir, plan_only);
     if (kind < 0 || kind > 2) kind = 2;
     const char *kn[] = { "cybersecurity", "coding", "general" };
