@@ -44,3 +44,5 @@ kev/
 sentinel-mid
 sentinel-tiny
 autotune/
+homeguard/pi/events.jsonl
+__pycache__/

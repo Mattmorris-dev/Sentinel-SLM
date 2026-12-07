@@ -1,0 +1,27 @@
+{
+  "plan": {"w": 14, "h": 11},
+  "rooms": [
+    {"name": "Porch",   "x": 5.0, "y": 9.0, "w": 4.0, "h": 2.0},
+    {"name": "Hall",    "x": 5.0, "y": 5.0, "w": 4.0, "h": 4.0},
+    {"name": "Living",  "x": 0.5, "y": 0.5, "w": 4.5, "h": 6.0},
+    {"name": "Kitchen", "x": 9.0, "y": 0.5, "w": 4.5, "h": 4.5},
+    {"name": "Bedroom", "x": 9.0, "y": 5.0, "w": 4.5, "h": 4.0},
+    {"name": "Bath",    "x": 5.0, "y": 0.5, "w": 4.0, "h": 4.5},
+    {"name": "Garden",  "x": 0.5, "y": 6.5, "w": 4.5, "h": 4.0}
+  ],
+  "nodes": [
+    {"id": "front-door", "name": "Front door (outside)", "role": "door", "x": 7.0, "y": 9.1, "rot": 180, "room": "Porch"},
+    {"id": "back-door",  "name": "Back door (outside)",  "role": "door", "x": 2.5, "y": 6.6, "rot": 180, "room": "Garden"},
+    {"id": "living",     "name": "Living room",          "role": "room", "x": 0.6, "y": 3.5, "rot": 90,  "room": "Living"},
+    {"id": "bedroom",    "name": "Bedroom",              "role": "room", "x": 13.4, "y": 7.0, "rot": 270, "room": "Bedroom"}
+  ],
+  "offline_secs": 5,
+  "udp_port": 5005,
+  "node_ips": [],
+  "serial_ports": [],
+  "ui_bind": "0.0.0.0",
+  "ui_port": 8088,
+  "ui_token": "",
+  "alert_command": [],
+  "event_log": "events.jsonl"
+}

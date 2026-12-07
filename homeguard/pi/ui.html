@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HomeGuard</title>
+<style>
+:root {
+  --bg: #f4f5f7; --panel: #ffffff; --ink: #1d2330; --muted: #667085; --line: #d0d5dd;
+  --room: #eef1f6; --room-edge: #98a2b3; --ok: #12805c; --warn: #b54708; --alarm: #c01048;
+  --person: #1570ef; --outside: #f04438;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1218; --panel: #171b23; --ink: #e6e9ef; --muted: #98a2b3; --line: #2a303c;
+    --room: #1c2230; --room-edge: #475467; --ok: #32d583; --warn: #fdb022; --alarm: #f63d68;
+    --person: #53b1fd; --outside: #f97066;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+       font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+header h1 { font-size: 17px; margin: 0; }
+#status { margin-left: auto; font-size: 13px; color: var(--muted); }
+#status.alarm { color: var(--alarm); font-weight: 600; }
+main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; padding: 16px; }
+@media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+.card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; }
+svg { width: 100%; height: auto; display: block; }
+.room rect { fill: var(--room); stroke: var(--room-edge); stroke-width: .04; }
+.room text { fill: var(--muted); font-size: .32px; }
+.node path { fill: var(--ok); }
+.node.off path { fill: var(--alarm); }
+.node text { fill: var(--ink); font-size: .26px; }
+.cone { fill: var(--ok); opacity: .08; }
+.person { fill: var(--person); }
+.person.outside { fill: var(--outside); }
+.pulse { fill: none; stroke: var(--person); stroke-width: .04; }
+.person.outside + .pulse { stroke: var(--outside); }
+ul { list-style: none; margin: 0; padding: 0; }
+li { padding: 6px 0; border-top: 1px solid var(--line); display: flex; gap: 8px; align-items: baseline; }
+li:first-child { border-top: 0; }
+.dot { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--ok); }
+.dot.off, .lvl-alarm .dot { background: var(--alarm); }
+.lvl-warn .dot { background: var(--warn); }
+.lvl-info .dot { background: var(--muted); }
+.meta { color: var(--muted); font-size: 12px; margin-left: auto; white-space: nowrap; }
+.counts { display: grid; grid-template-columns: 1fr auto auto auto; gap: 4px 12px; font-size: 13px; }
+.counts .h { color: var(--muted); font-size: 12px; }
+.side { display: grid; gap: 16px; align-content: start; }
+</style>
+</head>
+<body>
+<header><h1>HomeGuard</h1><span id="status">connecting…</span></header>
+<main>
+  <section class="card"><h2>House</h2><svg id="plan" role="img" aria-label="House plan with people and sensors"></svg></section>
+  <div class="side">
+    <section class="card"><h2>Rooms</h2><div class="counts" id="counts"></div></section>
+    <section class="card"><h2>Sensors</h2><ul id="nodes"></ul></section>
+    <section class="card"><h2>Alerts</h2><ul id="events"></ul></section>
+  </div>
+</main>
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const token = new URLSearchParams(location.search).get("token");
+const api = "api/state" + (token ? "?token=" + encodeURIComponent(token) : "");
+const el = (tag, attrs, parent) => { const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const ago = t => { const s = Math.round(Date.now()/1000 - t); return s < 60 ? s + "s ago" : Math.round(s/60) + "m ago"; };
+
+function drawPlan(s) {
+  const svg = document.getElementById("plan");
+  svg.setAttribute("viewBox", `-0.5 -0.5 ${s.plan.w + 2.5} ${s.plan.h + 3}`);
+  svg.replaceChildren();
+  for (const r of s.rooms) {
+    const g = el("g", {class: "room"}, svg);
+    el("rect", {x: r.x, y: r.y, width: r.w, height: r.h, rx: .08}, g);
+    el("text", {x: r.x + .15, y: r.y + .42}, g).textContent = r.name;
+  }
+  for (const n of s.nodes) {
+    const g = el("g", {class: "node" + (n.online && !n.tamper ? "" : " off"),
+                       transform: `translate(${n.x} ${n.y}) rotate(${n.rot})`}, svg);
+    if (n.online) el("path", {class: "cone", d: "M0 0 L-2.2 -4 A4.6 4.6 0 0 1 2.2 -4 Z"}, g);
+    el("path", {d: "M0 -.22 L.17 .14 L-.17 .14 Z"}, g);
+    const label = el("text", {x: 0, y: 0, transform: `rotate(${-n.rot}) translate(.25 .1)`}, g);
+    label.textContent = n.name + (n.hr ? ` · ♥ ${Math.round(n.hr)}` : "");
+  }
+  for (const p of s.people) {
+    const out = p.room === "outside" || s.nodes.some(n => n.id === p.node && n.role === "door");
+    el("circle", {class: "person" + (out ? " outside" : ""), cx: p.x, cy: p.y, r: .2}, svg);
+    if (p.moving) el("circle", {class: "pulse", cx: p.x, cy: p.y, r: .36}, svg);
+  }
+}
+
+function drawSide(s) {
+  const rooms = new Set([...Object.keys(s.radar_counts), ...Object.keys(s.camera_counts), ...Object.keys(s.heart_counts)]);
+  let h = '<span class="h">Room</span><span class="h">Radar</span><span class="h">♥</span><span class="h">Camera</span>';
+  for (const r of [...rooms].sort())
+    h += `<span>${esc(r)}</span><span>${s.radar_counts[r] ?? 0}</span><span>${s.heart_counts[r] ?? "–"}</span><span>${s.camera_counts[r] ?? "–"}</span>`;
+  if (!rooms.size) h += '<span style="grid-column:1/-1;color:var(--muted)">Nobody detected</span>';
+  document.getElementById("counts").innerHTML = h;
+
+  document.getElementById("nodes").innerHTML = s.nodes.map(n => {
+    const state = !n.online ? "no signal" : n.tamper ? "TAMPER" : (n.link || "online");
+    const vit = n.hr ? ` · ♥ ${Math.round(n.hr)} · breath ${Math.round(n.br ?? 0)}` : "";
+    return `<li><span class="dot ${n.online && !n.tamper ? "" : "off"}"></span><span>${esc(n.name)}${vit}</span><span class="meta">${esc(state)}</span></li>`;
+  }).join("");
+
+  const ev = [...s.events].reverse();
+  document.getElementById("events").innerHTML = ev.length ? ev.map(e =>
+    `<li class="lvl-${esc(e.level)}"><span class="dot"></span><span>${esc(e.text)}</span><span class="meta">${ago(e.t)}</span></li>`).join("")
+    : '<li><span class="meta" style="margin:0">No alerts</span></li>';
+
+  const st = document.getElementById("status");
+  const bad = s.nodes.filter(n => !n.online || n.tamper).length;
+  st.textContent = bad ? `${bad} sensor${bad > 1 ? "s need" : " needs"} attention` : `All ${s.nodes.length} sensors online · ${s.people.length} people`;
+  st.className = bad ? "alarm" : "";
+}
+
+async function tick() {
+  try {
+    const r = await fetch(api, {cache: "no-store"});
+    if (!r.ok) throw new Error(r.status);
+    const s = await r.json();
+    drawPlan(s); drawSide(s);
+  } catch (e) {
+    const st = document.getElementById("status");
+    st.textContent = "hub unreachable"; st.className = "alarm";
+  }
+}
+tick(); setInterval(tick, 1000);
+</script>
+</body>
+</html>
