@@ -3089,6 +3089,38 @@ static void print_usage(const char *prog) {
         VERSION, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
+/* Dictionary lookup for chat: "define X", "what does X mean", "meaning of X".
+ * Prints up to 5 senses of X from corpus/dictionary/dictionary.txt
+ * (fetch_dictionary.sh). Returns 1 if the line was a definition question. */
+static int dict_query(const char *low) {
+    static const char *pre[] = { "define ", "definition of ", "meaning of ", "what does ", "what is the meaning of ", NULL };
+    const char *w = NULL;
+    for (int i = 0; pre[i] && !w; i++) {
+        const char *p = strstr(low, pre[i]);
+        if (p && (p == low || p[-1] == ' ')) w = p + strlen(pre[i]);
+    }
+    if (!w) return 0;
+    if (strncmp(w, "the word ", 9) == 0) w += 9;
+    char word[64]; size_t n = 0;
+    while (*w && n < sizeof word - 1 && (isalnum((unsigned char)*w) || *w == '-' || *w == '\'' ||
+           (*w == ' ' && strncmp(w, " mean", 5) != 0 && w[1] && w[1] != '?')))
+        word[n++] = *w++;
+    while (n && word[n - 1] == ' ') n--;
+    word[n] = '\0';
+    if (!n) return 0;
+    FILE *f = fopen("corpus/dictionary/dictionary.txt", "r");
+    if (!f) { printf("  (no dictionary yet: run ./fetch_dictionary.sh)\n"); return 1; }
+    char line[1024]; int found = 0;
+    while (fgets(line, sizeof line, f) && found < 5) {
+        if (strncasecmp(line, word, n) == 0 && line[n] == ' ' && line[n + 1] == '(') {
+            printf("  %s", line); found++;
+        } else if (found) break;              /* entries are sorted: senses are adjacent */
+    }
+    fclose(f);
+    if (!found) printf("  (\"%s\" is not in the dictionary)\n", word);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     /* ---- help / version ---- */
     if (argc >= 2 && (strcmp(argv[1], "--help") == 0 ||
@@ -3239,7 +3271,9 @@ int main(int argc, char **argv) {
             char low[512]; size_t i;
             for (i = 0; line[i] && i < sizeof low - 1; i++) low[i] = (char)tolower((unsigned char)line[i]);
             low[i] = '\0';
-            if (strstr(low, "cve") || strstr(low, "vuln") || strstr(low, "exploit")) {
+            if (dict_query(low)) {
+                /* definition printed from the dictionary */
+            } else if (strstr(low, "cve") || strstr(low, "vuln") || strstr(low, "exploit")) {
                 setenv("SLM_AGENT_FACTS", "1", 1);
                 (void)run_agent(0, line);
                 unsetenv("SLM_AGENT_FACTS");          /* facts come from the corpus */
