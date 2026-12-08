@@ -52,7 +52,8 @@ for c in cvechunk-*.txt; do
     i=$((i+1))
     [ -e "$c.done" ] && continue
     echo "== training chunk $i/$n (Ctrl-C is safe: it saves every 1000 steps)"
-    SLM_THREADS="${SLM_THREADS:-$(nproc)}" SLM_EPOCHS="$STEPS" "$BIN" --train "$c" && touch "$c.done"
+    steps=$(( $(stat -c %s "$c") / 32 )); [ "$steps" -gt "$STEPS" ] && steps=$STEPS   # a short last chunk gets fewer steps, not 100 passes
+    SLM_THREADS="${SLM_THREADS:-$(nproc)}" SLM_EPOCHS="$steps" "$BIN" --train "$c" && touch "$c.done"
 done
 rm -f cvechunk-*.txt cvechunk-*.txt.done
 
