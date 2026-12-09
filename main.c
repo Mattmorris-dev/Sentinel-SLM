@@ -3275,7 +3275,7 @@ int main(int argc, char **argv) {
                 /* definition printed from the dictionary */
             } else if (strstr(low, "cve") || strstr(low, "vuln") || strstr(low, "exploit")) {
                 setenv("SLM_AGENT_FACTS", "1", 1);
-                (void)run_agent(0, line);
+                (void)run_agent(2, line);              /* 20 s cap: the CVE corpus is ~200 MB on a cold cache */
                 unsetenv("SLM_AGENT_FACTS");          /* facts come from the corpus */
             }
             snprintf(prompt, sizeof prompt, "%sUser: %s\nSentinel:", hist, line);
