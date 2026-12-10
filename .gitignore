@@ -48,3 +48,4 @@ homeguard/pi/events.jsonl
 __pycache__/
 .claude/
 sentinel-*.bpe
+llm/

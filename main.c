@@ -2069,7 +2069,8 @@ static void extract_keywords(const char *task, char *out, size_t outsz) {
         "might","right","there","here","about","please","could","would","some",
         "look","give","tell","need","want","have","does","into","them","they",
         "cve","cves","vuln","vulnerability","vulnerabilities","lookup","search",
-        "the","and","for","are","how","any","all","get","new","latest", NULL };
+        "the","and","for","are","how","any","all","get","new","latest",
+        "exploit","exploits","exploited","known","public","there", NULL };
     char tok[64];
     size_t oi = 0; int first = 1;
     const char *p = task;
@@ -2093,6 +2094,15 @@ static void extract_keywords(const char *task, char *out, size_t outsz) {
 }
 
 static int g_cmd_is_lookup = 0;   /* last build_command produced a corpus search */
+
+/* facts gathered by lookups during one chat turn, handed to the LLM voice */
+static char g_facts[6000]; static size_t g_facts_len = 0; static int g_facts_on = 0;
+static void facts_add(const char *s) {
+    if (!g_facts_on) return;
+    size_t n = strlen(s);
+    if (g_facts_len + n >= sizeof g_facts) n = sizeof g_facts - g_facts_len - 1;
+    memcpy(g_facts + g_facts_len, s, n); g_facts_len += n; g_facts[g_facts_len] = '\0';
+}
 static int build_command(const char *task, char *cmd, size_t cmdsz,
                          char *tmpdir, size_t tmpsz, int plan_only) {
     if (tmpsz) tmpdir[0] = '\0';
@@ -2392,6 +2402,7 @@ static void agent_emit(void *ctx, const char *buf, size_t n) {
         }
         if (o->at_bol) { fputs("  │  ", stdout); o->at_bol = 0; }
         putchar(ch);
+        { char s[2] = { ch, 0 }; facts_add(s); }
         if (ch == '\n') o->at_bol = 1;
     }
 }
@@ -3092,6 +3103,45 @@ static void print_usage(const char *prog) {
 /* Dictionary lookup for chat: "define X", "what does X mean", "meaning of X".
  * Prints up to 5 senses of X from corpus/dictionary/dictionary.txt
  * (fetch_dictionary.sh). Returns 1 if the line was a definition question. */
+/* ---- optional LLM voice: a small pre-trained model (e.g. SmolLM2 via llama.cpp)
+ * writes the chat reply, grounded in the facts Sentinel's lookups found.
+ *   SLM_LLM_BIN=/path/llama-completion  SLM_LLM_MODEL=/path/model.gguf  ./sentinel --chat */
+typedef struct { char *buf; size_t len, cap; } CapBuf;
+static void cap_emit(void *ctx, const char *b, size_t n) {
+    CapBuf *c = ctx;
+    if (c->len + n >= c->cap) n = c->cap - c->len - 1;
+    memcpy(c->buf + c->len, b, n); c->len += n; c->buf[c->len] = '\0';
+}
+
+static int llm_reply(const char *facts, const char *hist, const char *user, char *out, size_t outsz) {
+    const char *bin = getenv("SLM_LLM_BIN"), *model = getenv("SLM_LLM_MODEL");
+    if (!bin || !model || strchr(bin, '\'') || strchr(model, '\'')) return 0;
+    char path[] = "/tmp/sentinel-prompt-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) return 0;
+    FILE *f = fdopen(fd, "w");
+    fprintf(f, "<|im_start|>system\nYou are Sentinel, a friendly, concise security assistant. "
+               "Answer in clear modern English, in a few short sentences or a short list. "
+               "To fix a vulnerability, tell the user to upgrade to a fixed version named in the facts or apply the listed action; never invent commands.");
+    if (facts && facts[0])
+        fprintf(f, " Use these facts from Sentinel's database; do not invent CVE ids, versions or dates:\n%s", facts);
+    fprintf(f, "<|im_end|>\n%s<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", hist, user);
+    fclose(f);
+    const char *th = getenv("SLM_THREADS");
+    char cmd[1024];
+    snprintf(cmd, sizeof cmd, "'%s' -m '%s' -no-cnv --no-display-prompt -n 260 --temp 0.3 --repeat-penalty 1.2 -c 4096 -t %d -f %s 2>/dev/null",
+             bin, model, th ? atoi(th) : 4, path);
+    CapBuf c = { out, 0, outsz }; out[0] = '\0';
+    int code = run_capped(cmd, 180, cap_emit, &c);
+    unlink(path);
+    char *e = strstr(out, "[end of text]"); if (e) *e = '\0';
+    size_t n = strlen(out);
+    while (n && isspace((unsigned char)out[n - 1])) out[--n] = '\0';
+    size_t lead = strspn(out, " \t\r\n");
+    if (lead) memmove(out, out + lead, n - lead + 1), n -= lead;
+    return code == 0 && n > 0;
+}
+
 static int dict_query(const char *low) {
     static const char *pre[] = { "define ", "definition of ", "meaning of ", "what does ", "what is the meaning of ", NULL };
     const char *w = NULL;
@@ -3113,7 +3163,7 @@ static int dict_query(const char *low) {
     char line[1024]; int found = 0;
     while (fgets(line, sizeof line, f) && found < 5) {
         if (strncasecmp(line, word, n) == 0 && line[n] == ' ' && line[n + 1] == '(') {
-            printf("  %s", line); found++;
+            printf("  %s", line); facts_add(line); found++;
         } else if (found) break;              /* entries are sorted: senses are adjacent */
     }
     fclose(f);
@@ -3271,12 +3321,27 @@ int main(int argc, char **argv) {
             char low[512]; size_t i;
             for (i = 0; line[i] && i < sizeof low - 1; i++) low[i] = (char)tolower((unsigned char)line[i]);
             low[i] = '\0';
+            g_facts_len = 0; g_facts[0] = '\0'; g_facts_on = 1;
             if (dict_query(low)) {
                 /* definition printed from the dictionary */
             } else if (strstr(low, "cve") || strstr(low, "vuln") || strstr(low, "exploit")) {
                 setenv("SLM_AGENT_FACTS", "1", 1);
-                (void)run_agent(2, line);              /* 20 s cap: the CVE corpus is ~200 MB on a cold cache */
+                char task[600];                        /* "exploits for X" -> a CVE corpus search, not recon */
+                snprintf(task, sizeof task, "%s%s", strstr(low, "cve") || strstr(low, "vuln") ? "" : "cve ", line);
+                (void)run_agent(2, task);              /* 20 s cap: the CVE corpus is ~200 MB on a cold cache */
                 unsetenv("SLM_AGENT_FACTS");          /* facts come from the corpus */
+            }
+            g_facts_on = 0;
+            static char llm_hist[3000], llm_out[4096];
+            if (llm_reply(g_facts, llm_hist, line, llm_out, sizeof llm_out)) {
+                printf("Sentinel: %s\n", llm_out);
+                fflush(stdout);
+                /* keep the last couple of turns as ChatML context */
+                char t[2400];
+                snprintf(t, sizeof t, "<|im_start|>user\n%.300s<|im_end|>\n<|im_start|>assistant\n%.1500s<|im_end|>\n", line, llm_out);
+                if (strlen(llm_hist) + strlen(t) >= sizeof llm_hist) llm_hist[0] = '\0';
+                strcat(llm_hist, t);
+                continue;
             }
             snprintf(prompt, sizeof prompt, "%sUser: %s\nSentinel:", hist, line);
             chat_reply(prompt, reply, sizeof reply, 400);
