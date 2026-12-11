@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""train_lora.py — LoRA fine-tune SmolLM2 on Sentinel's chat data (CPU is fine, GPU is faster).
+
+  python3 finetune/train_lora.py BASE_DIR DATA_DIR OUT_DIR [--max-minutes M]
+Loss is computed on the assistant's reply only. Saves the merged model to OUT_DIR/merged
+(convert with llama.cpp's convert_hf_to_gguf.py for llama.cpp / Raspberry Pi use).
+"""
+import json, math, os, random, sys, time
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import LoraConfig, get_peft_model
+
+base, data, out = sys.argv[1:4]
+max_min = float(sys.argv[sys.argv.index("--max-minutes") + 1]) if "--max-minutes" in sys.argv else 1e9
+torch.manual_seed(0); random.seed(0)
+torch.set_num_threads(os.cpu_count() or 4)
+tok = AutoTokenizer.from_pretrained(base)
+model = AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.float32)
+model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, task_type="CAUSAL_LM",
+                       target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
+model.print_trainable_parameters()
+MAXLEN = 640
+
+
+def encode(ex):
+    msgs = ex["messages"]
+    prompt = tok.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=True)
+    full = prompt + msgs[-1]["content"] + "<|im_end|>\n"
+    p_ids = tok(prompt, add_special_tokens=False)["input_ids"]
+    ids = tok(full, add_special_tokens=False)["input_ids"]
+    if len(ids) > MAXLEN:                      # keep the reply: trim the facts in the middle of the prompt
+        cut = len(ids) - MAXLEN
+        if len(p_ids) - cut < 64:
+            return None
+        ids = ids[:len(p_ids) - cut - 16] + ids[len(p_ids) - 16:]
+        p_len = len(p_ids) - cut
+    else:
+        p_len = len(p_ids)
+    labels = [-100] * p_len + ids[p_len:]
+    return torch.tensor(ids), torch.tensor(labels)
+
+
+def load(path):
+    return [e for e in (encode(json.loads(l)) for l in open(path)) if e]
+
+
+train, ev = load(os.path.join(data, "train.jsonl")), load(os.path.join(data, "eval.jsonl"))
+print(f"{len(train)} train / {len(ev)} eval examples")
+
+
+def eval_loss():
+    model.eval(); tot = n = 0
+    with torch.no_grad():
+        for ids, lab in ev:
+            l = model(input_ids=ids[None], labels=lab[None]).loss
+            k = int((lab != -100).sum()); tot += l.item() * k; n += k
+    model.train()
+    return tot / max(n, 1)
+
+
+ACC = 8                                       # examples per optimizer step
+steps = math.ceil(len(train) / ACC)
+opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=2e-4, weight_decay=0.0)
+sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / 30) * max(0.1, 0.5 * (1 + math.cos(math.pi * s / steps))))
+print(f"eval loss before: {eval_loss():.4f}", flush=True)
+random.shuffle(train)
+t0 = time.time(); model.train(); run = 0.0
+for s in range(steps):
+    batch = train[s * ACC:(s + 1) * ACC]
+    for ids, lab in batch:
+        loss = model(input_ids=ids[None], labels=lab[None]).loss / len(batch)
+        loss.backward(); run += loss.item()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    opt.step(); sched.step(); opt.zero_grad()
+    if (s + 1) % 25 == 0:
+        el = (time.time() - t0) / 60
+        print(f"step {s+1}/{steps}  loss {run/25:.4f}  {el:.1f} min  (~{el/(s+1)*(steps-s-1):.0f} min left)", flush=True); run = 0.0
+    if (s + 1) % 200 == 0 or s == steps - 1 or (time.time() - t0) / 60 > max_min:
+        print(f"eval loss at step {s+1}: {eval_loss():.4f}", flush=True)
+        model.save_pretrained(os.path.join(out, "lora"))
+        if (time.time() - t0) / 60 > max_min:
+            print("time limit reached"); break
+merged = model.merge_and_unload()
+merged.save_pretrained(os.path.join(out, "merged"), safe_serialization=True)
+tok.save_pretrained(os.path.join(out, "merged"))
+print("saved", os.path.join(out, "merged"))
