@@ -2168,7 +2168,8 @@ static int build_command(const char *task, char *cmd, size_t cmdsz,
              * train-cve.sh): the exploit-annotated set first, then all CVEs */
             "if [ -n '%s' ] && ls corpus/cve_*/*.txt >/dev/null 2>&1; then "
             "  e=$(awk -v id='%s' 'BEGIN{RS=\"\"} $1==id {print; exit}' "
-            "      corpus/cve_exploited/*.txt corpus/cve_all/*.txt 2>/dev/null); "
+            /* list only files that exist: mawk aborts on a missing one */
+            "      $(ls corpus/cve_exploited/*.txt corpus/cve_all/*.txt 2>/dev/null) /dev/null 2>/dev/null); "
             "  if [ -n \"$e\" ]; then echo \"[retrieval agent] exact entry:\"; echo \"$e\"; exit 0; fi; "
             "fi; "
             /* keyword search over structured CVE entries (whole entries, not file heads) */
@@ -2183,7 +2184,7 @@ static int build_command(const char *task, char *cmd, size_t cmdsz,
             "  e=$(awk -v kw=\"$SLM_KW\" \"$aw\"' hit($0) { d=\"\"; if (match($0, /[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/)) d=substr($0, RSTART, 10); "
             "      for (j=1;j<=3;j++) if (d > bd[j]) { for (q=3;q>j;q--) { bd[q]=bd[q-1]; be[q]=be[q-1] } bd[j]=d; be[j]=$0; break } } "
             "      END { for (j=1;j<=3;j++) if (be[j]!=\"\") print be[j] \"\\n\" }' "
-            "      corpus/cve_exploited/*.txt 2>/dev/null); "
+            "      $(ls corpus/cve_exploited/*.txt corpus/cve_kev/*.txt 2>/dev/null) /dev/null 2>/dev/null); "
             "  [ -z \"$e\" ] && e=$(awk -v kw=\"$SLM_KW\" \"$aw\"' hit($0) { print; print \"\"; if (++c >= 3) exit }' "
             "      $(ls -r corpus/cve_all/*.txt) 2>/dev/null); "
             "  if [ -n \"$e\" ]; then echo \"[retrieval agent] matching CVEs for: $SLM_KW\"; echo \"$e\"; exit 0; fi; "
@@ -3306,7 +3307,10 @@ int main(int argc, char **argv) {
 
     /* ---- chat: the model reads the conversation so far and writes a reply ---- */
     if (argc >= 2 && strcmp(argv[1], "--chat") == 0) {
-        if (load_model(CKPT_PATH) != 1) { fprintf(stderr, "no usable checkpoint '%s'\n", CKPT_PATH); return 1; }
+        /* with an LLM voice configured the GRU checkpoint is only a fallback */
+        if (load_model(CKPT_PATH) != 1 && !(getenv("SLM_LLM_BIN") && getenv("SLM_LLM_MODEL"))) {
+            fprintf(stderr, "no usable checkpoint '%s'\n", CKPT_PATH); return 1;
+        }
         static char hist[1024], prompt[1400], reply[700], line[512];
         hist[0] = '\0';
         { const char *sd = getenv("SLM_SEED");   /* varied replies unless a seed is pinned */
