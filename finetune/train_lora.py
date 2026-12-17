@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """train_lora.py — LoRA fine-tune SmolLM2 on Sentinel's chat data (CPU is fine, GPU is faster).
 
-  python3 finetune/train_lora.py BASE_DIR DATA_DIR OUT_DIR [--max-minutes M] [--resume STEP]
+  python3 finetune/train_lora.py BASE_DIR DATA_DIR OUT_DIR [--max-minutes M] [--resume STEP] [--init-lora DIR] [--lr LR]
 --resume continues a stopped run from OUT_DIR/lora at step STEP (the last saved step).
+--init-lora starts a new round from an earlier adapter (e.g. round 1's lora) instead of from scratch.
 Loss is computed on the assistant's reply only. Saves the merged model to OUT_DIR/merged
 (convert with llama.cpp's convert_hf_to_gguf.py for llama.cpp / Raspberry Pi use).
 """
@@ -20,10 +21,12 @@ model = AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.float32)
 model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, task_type="CAUSAL_LM",
                        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
 START = int(sys.argv[sys.argv.index("--resume") + 1]) if "--resume" in sys.argv else 0
-if START:                                     # continue a stopped run from OUT_DIR/lora at step START
+INIT = sys.argv[sys.argv.index("--init-lora") + 1] if "--init-lora" in sys.argv else None
+LR = float(sys.argv[sys.argv.index("--lr") + 1]) if "--lr" in sys.argv else 2e-4
+if START or INIT:                             # continue a stopped run, or start a new round from an earlier adapter
     from peft import set_peft_model_state_dict
     from safetensors.torch import load_file
-    set_peft_model_state_dict(model, load_file(os.path.join(out, "lora", "adapter_model.safetensors")))
+    set_peft_model_state_dict(model, load_file(os.path.join(INIT or os.path.join(out, "lora"), "adapter_model.safetensors")))
 model.print_trainable_parameters()
 MAXLEN = 640
 
@@ -66,7 +69,7 @@ def eval_loss():
 
 ACC = 8                                       # examples per optimizer step
 steps = math.ceil(len(train) / ACC)
-opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=2e-4, weight_decay=0.0)
+opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=LR, weight_decay=0.0)
 # warmup (re-warm after a resume, since optimizer state is not saved), then cosine decay
 sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1.0, (i + 1) / 30) * max(0.1, 0.5 * (1 + math.cos(math.pi * (i + START) / steps))))
 print(f"eval loss before: {eval_loss():.4f}", flush=True)
