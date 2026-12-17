@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """train_lora.py — LoRA fine-tune SmolLM2 on Sentinel's chat data (CPU is fine, GPU is faster).
 
-  python3 finetune/train_lora.py BASE_DIR DATA_DIR OUT_DIR [--max-minutes M]
+  python3 finetune/train_lora.py BASE_DIR DATA_DIR OUT_DIR [--max-minutes M] [--resume STEP]
+--resume continues a stopped run from OUT_DIR/lora at step STEP (the last saved step).
 Loss is computed on the assistant's reply only. Saves the merged model to OUT_DIR/merged
 (convert with llama.cpp's convert_hf_to_gguf.py for llama.cpp / Raspberry Pi use).
 """
@@ -18,6 +19,11 @@ tok = AutoTokenizer.from_pretrained(base)
 model = AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.float32)
 model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, task_type="CAUSAL_LM",
                        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
+START = int(sys.argv[sys.argv.index("--resume") + 1]) if "--resume" in sys.argv else 0
+if START:                                     # continue a stopped run from OUT_DIR/lora at step START
+    from peft import set_peft_model_state_dict
+    from safetensors.torch import load_file
+    set_peft_model_state_dict(model, load_file(os.path.join(out, "lora", "adapter_model.safetensors")))
 model.print_trainable_parameters()
 MAXLEN = 640
 
@@ -61,11 +67,12 @@ def eval_loss():
 ACC = 8                                       # examples per optimizer step
 steps = math.ceil(len(train) / ACC)
 opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=2e-4, weight_decay=0.0)
-sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / 30) * max(0.1, 0.5 * (1 + math.cos(math.pi * s / steps))))
+# warmup (re-warm after a resume, since optimizer state is not saved), then cosine decay
+sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1.0, (i + 1) / 30) * max(0.1, 0.5 * (1 + math.cos(math.pi * (i + START) / steps))))
 print(f"eval loss before: {eval_loss():.4f}", flush=True)
-random.shuffle(train)
+random.shuffle(train)                         # same seed -> same order, so a resume skips seen examples
 t0 = time.time(); model.train(); run = 0.0
-for s in range(steps):
+for s in range(START, steps):
     batch = train[s * ACC:(s + 1) * ACC]
     for ids, lab in batch:
         loss = model(input_ids=ids[None], labels=lab[None]).loss / len(batch)
@@ -74,7 +81,7 @@ for s in range(steps):
     opt.step(); sched.step(); opt.zero_grad()
     if (s + 1) % 25 == 0:
         el = (time.time() - t0) / 60
-        print(f"step {s+1}/{steps}  loss {run/25:.4f}  {el:.1f} min  (~{el/(s+1)*(steps-s-1):.0f} min left)", flush=True); run = 0.0
+        print(f"step {s+1}/{steps}  loss {run/25:.4f}  {el:.1f} min  (~{el/(s+1-START)*(steps-s-1):.0f} min left)", flush=True); run = 0.0
     if (s + 1) % 200 == 0 or s == steps - 1 or (time.time() - t0) / 60 > max_min:
         print(f"eval loss at step {s+1}: {eval_loss():.4f}", flush=True)
         model.save_pretrained(os.path.join(out, "lora"))
