@@ -2070,7 +2070,9 @@ static void extract_keywords(const char *task, char *out, size_t outsz) {
         "look","give","tell","need","want","have","does","into","them","they",
         "cve","cves","vuln","vulnerability","vulnerabilities","lookup","search",
         "the","and","for","are","how","any","all","get","new","latest",
-        "exploit","exploits","exploited","known","public","there", NULL };
+        "exploit","exploits","exploited","known","public","there",
+        "vulnerable","secure","safe","being","attacked","attack","attacks","issues","security",
+        "bugs","list","should","worry","update","patch","fix", NULL };
     char tok[64];
     size_t oi = 0; int first = 1;
     const char *p = task;
