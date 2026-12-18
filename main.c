@@ -3121,7 +3121,21 @@ static void cap_emit(void *ctx, const char *b, size_t n) {
     memcpy(c->buf + c->len, b, n); c->len += n; c->buf[c->len] = '\0';
 }
 
+#include "tfm.c"                                   /* Sentinel's own transformer engine */
+
 static int llm_reply(const char *facts, const char *hist, const char *user, char *out, size_t outsz) {
+    const char *tfm = getenv("SLM_TFM");             /* built-in engine: no llama.cpp needed */
+    if (tfm && tfm[0]) {
+        if (!tfm_load(tfm)) { fprintf(stderr, "cannot load transformer model '%s'\n", tfm); return 0; }
+        static char pr[16384];
+        snprintf(pr, sizeof pr, "<|im_start|>system\nYou are Sentinel, a friendly, concise security assistant. "
+                 "Answer in clear modern English, in a few short sentences or a short list. "
+                 "To fix a vulnerability, tell the user to upgrade to a fixed version named in the facts or apply the listed action; never invent commands.%s%s"
+                 "<|im_end|>\n%s<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
+                 facts && facts[0] ? " Use these facts from Sentinel's database; do not invent CVE ids, versions or dates:\n" : "",
+                 facts && facts[0] ? facts : "", hist, user);
+        return tfm_generate(pr, out, outsz, 260, 0.3f) && out[0];
+    }
     const char *bin = getenv("SLM_LLM_BIN"), *model = getenv("SLM_LLM_MODEL");
     if (!bin || !model || strchr(bin, '\'') || strchr(model, '\'')) return 0;
     char path[] = "/tmp/sentinel-prompt-XXXXXX";
@@ -3315,7 +3329,7 @@ int main(int argc, char **argv) {
     /* ---- chat: the model reads the conversation so far and writes a reply ---- */
     if (argc >= 2 && strcmp(argv[1], "--chat") == 0) {
         /* with an LLM voice configured the GRU checkpoint is only a fallback */
-        if (load_model(CKPT_PATH) != 1 && !(getenv("SLM_LLM_BIN") && getenv("SLM_LLM_MODEL"))) {
+        if (load_model(CKPT_PATH) != 1 && !(getenv("SLM_LLM_BIN") && getenv("SLM_LLM_MODEL")) && !getenv("SLM_TFM")) {
             fprintf(stderr, "no usable checkpoint '%s'\n", CKPT_PATH); return 1;
         }
         static char hist[1024], prompt[1400], reply[700], line[512];

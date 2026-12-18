@@ -311,6 +311,19 @@ gradcheck  ->  PASS
 Run it after any change to the network math. LayerNorm checkpoints use a different
 format tag, so LN and non-LN builds won't load each other's files by mistake.
 
+## Built-in transformer voice (pure C)
+
+`tfm.c` runs Llama-style models (SmolLM2 360M / 1.7B, including your fine-tuned ones)
+inside Sentinel itself — no llama.cpp. Sentinel's lookups still supply the facts.
+
+```sh
+python3 finetune/export_tfm.py MODEL_DIR sentinel-voice.tfm   # Hugging Face folder -> 8-bit .tfm
+gcc -O3 -march=native -fopenmp -DUSE_FLOAT -o sentinel main.c -lm -pthread
+SLM_TFM=sentinel-voice.tfm ./sentinel --chat
+```
+
+`-fopenmp` uses every core; without it the engine runs on one.
+
 ## Optional online advisor (opt-in)
 
 Sentinel is **100% local by default and never phones home.** Exactly one feature reaches
