@@ -98,6 +98,8 @@ def answer(q, facts):
             continue
         f = fields(b)
         seen.add(cid)
+        if not re.search(r"\b(" + "|".join(map(re.escape, term.split("|"))) + r")\b", b, re.I):
+            continue                                  # substring hit ("pear" in "appear"): not relevant
         if "KNOWN EXPLOITED" in b.split("\n")[0]:
             if not f.get("Name"):
                 continue
