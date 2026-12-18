@@ -2,7 +2,8 @@
 """train_lora.py — LoRA fine-tune SmolLM2 on Sentinel's chat data (CPU is fine, GPU is faster).
 
   python3 finetune/train_lora.py BASE_DIR DATA_DIR OUT_DIR [--max-minutes M] [--resume STEP] [--init-lora DIR] [--lr LR]
---resume continues a stopped run from OUT_DIR/lora at step STEP (the last saved step).
+--resume continues a stopped run from OUT_DIR/lora at step STEP (the last saved step);
+--resume auto reads that step from OUT_DIR/lora/step.txt (saved every 50 steps), or starts fresh.
 --init-lora starts a new round from an earlier adapter (e.g. round 1's lora) instead of from scratch.
 Loss is computed on the assistant's reply only. Saves the merged model to OUT_DIR/merged
 (convert with llama.cpp's convert_hf_to_gguf.py for llama.cpp / Raspberry Pi use).
@@ -20,9 +21,16 @@ tok = AutoTokenizer.from_pretrained(base)
 model = AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.float32)
 model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, task_type="CAUSAL_LM",
                        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
-START = int(sys.argv[sys.argv.index("--resume") + 1]) if "--resume" in sys.argv else 0
+RES = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else "0"
+if RES == "auto":                             # pick up from the last save, or start fresh if there is none
+    sf = os.path.join(out, "lora", "step.txt")
+    RES = open(sf).read().strip() if os.path.exists(sf) else "0"
+START = int(RES)
 INIT = sys.argv[sys.argv.index("--init-lora") + 1] if "--init-lora" in sys.argv else None
 LR = float(sys.argv[sys.argv.index("--lr") + 1]) if "--lr" in sys.argv else 2e-4
+if START:
+    INIT = None                               # resuming: the saved adapter, not the starting one
+    print(f"resuming at step {START}", flush=True)
 if START or INIT:                             # continue a stopped run, or start a new round from an earlier adapter
     from peft import set_peft_model_state_dict
     from safetensors.torch import load_file
@@ -87,7 +95,10 @@ for s in range(START, steps):
         print(f"step {s+1}/{steps}  loss {run/25:.4f}  {el:.1f} min  (~{el/(s+1-START)*(steps-s-1):.0f} min left)", flush=True); run = 0.0
     if (s + 1) % 200 == 0 or s == steps - 1 or (time.time() - t0) / 60 > max_min:
         print(f"eval loss at step {s+1}: {eval_loss():.4f}", flush=True)
-        model.save_pretrained(os.path.join(out, "lora"))
+    if (s + 1) % 50 == 0 or s == steps - 1 or (time.time() - t0) / 60 > max_min:
+        model.save_pretrained(os.path.join(out, "lora"))   # frequent saves: cloud containers can restart
+        with open(os.path.join(out, "lora", "step.txt"), "w") as f:
+            f.write(str(s + 1))
         if (time.time() - t0) / 60 > max_min:
             print("time limit reached"); break
 merged = model.merge_and_unload()
