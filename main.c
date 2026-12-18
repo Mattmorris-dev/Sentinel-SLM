@@ -2170,7 +2170,12 @@ static int build_command(const char *task, char *cmd, size_t cmdsz,
             "  e=$(awk -v id='%s' 'BEGIN{RS=\"\"} $1==id {print; exit}' "
             /* list only files that exist: mawk aborts on a missing one */
             "      $(ls corpus/cve_exploited/*.txt corpus/cve_all/*.txt 2>/dev/null) /dev/null 2>/dev/null); "
-            "  if [ -n \"$e\" ]; then echo \"[retrieval agent] exact entry:\"; echo \"$e\"; exit 0; fi; "
+            "  if [ -n \"$e\" ]; then echo \"[retrieval agent] exact entry:\"; echo \"$e\"; "
+            /* add the known-exploited record too, so 'is it being exploited?' has an answer */
+            "    k=$(awk -v id=\"$(echo \"$e\" | head -1 | cut -d' ' -f1)\" 'BEGIN{RS=\"\"} $1==id {print; exit}' "
+            "        $(ls corpus/cve_kev/*.txt 2>/dev/null) /dev/null 2>/dev/null); "
+            "    if [ -n \"$k\" ]; then echo; echo \"$k\"; else echo; echo \"Not on CISA's known-exploited list.\"; fi; "
+            "    exit 0; fi; "
             "fi; "
             /* keyword search over structured CVE entries (whole entries, not file heads) */
             "if [ '%s' = cve ] && [ -n \"$SLM_KW\" ] && ls corpus/cve_*/*.txt >/dev/null 2>&1; then "
