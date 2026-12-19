@@ -474,3 +474,90 @@ static int guard_wanted(const char *low) {
     for (int i = 0; k[i]; i++) if (strstr(low, k[i])) return 1;
     return 0;
 }
+
+/* ---- MITRE ATT&CK lookup for chat (corpus/attack/attack.txt from fetch_attack.py) ----
+ * A technique id (T1059.001) gives that entry; otherwise words like "defend against",
+ * "mitigate", "technique" search technique names. Writes up to 2 entries into out. */
+static int attack_lookup(const char *line, const char *low, char *out, size_t outsz) {
+    char want[16] = "";
+    for (const char *p = line; *p; p++)
+        if ((*p == 'T' || *p == 't') && isdigit((unsigned char)p[1]) && isdigit((unsigned char)p[2]) && isdigit((unsigned char)p[3]) &&
+            isdigit((unsigned char)p[4]) && !isalnum((unsigned char)p[5] == '.' ? p[9] : p[5]) && (p == line || !isalnum((unsigned char)p[-1]))) {
+            size_t l = (p[5] == '.' && isdigit((unsigned char)p[6]) && isdigit((unsigned char)p[7]) && isdigit((unsigned char)p[8])) ? 9 : 5;
+            memcpy(want, p, l); want[l] = 0; want[0] = 'T';
+            break;
+        }
+    static const char *cue[] = { "att&ck", "attack technique", "mitre", "technique", "tactic", "defend against", "protect against",
+        "defend from", "protect from", "mitigate", "mitigation", "how do i stop", "how to stop", "how do i prevent", "how to prevent",
+        "how do i detect", "how to detect", "defense against", "defence against", NULL };
+    int cued = 0;
+    for (int i = 0; cue[i]; i++) if (strstr(low, cue[i])) cued = 1;
+    if (!want[0] && !cued) return 0;
+    (void)0;
+    FILE *f = fopen("corpus/attack/attack.txt", "r");
+    if (!f) return 0;
+    /* query words: 4+ letters, not filler */
+    static const char *stop[] = { "what", "does", "with", "from", "that", "this", "have", "they", "about", "against", "defend", "protect",
+        "mitigate", "mitigation", "mitigations", "technique", "techniques", "tactic", "mitre", "attack", "attacks", "attacker", "attackers",
+        "stop", "prevent", "detect", "defense", "defence", "should", "would", "could", "there", "their", "using", "into", "when", "which",
+        "where", "explain", "tell", "work", "works", "used", "network", "system", "systems", "file", "files", "data", "computer",
+        "machine", "server", "my", "make", "keep", "safe", "against", "best", "ways", NULL };
+    /* everyday words -> the technique they mean */
+    static const struct { const char *w, *id; } alias[] = { {"ransomware","T1486"}, {"keylog","T1056.001"}, {"phish","T1566"},
+        {"miner","T1496"}, {"mining","T1496"}, {"cryptojack","T1496"}, {"brute","T1110"}, {"password spray","T1110.003"},
+        {"reverse shell","T1059.004"}, {"mimikatz","T1003"}, {"rootkit","T1014"}, {"ddos","T1498"}, {"denial of service","T1498"},
+        {"sql injection","T1190"}, {"web shell","T1505.003"}, {"webshell","T1505.003"}, {"supply chain","T1195"}, {"exfiltrat","T1041"},
+        {"watering hole","T1189"}, {"drive-by","T1189"}, {"usb","T1091"}, {"dns tunnel","T1071.004"}, {"macro","T1204.002"},
+        {"privilege escalation","T1068"}, {"rdp","T1021.001"}, {"pass the hash","T1550.002"}, {"pass-the-hash","T1550.002"},
+        {"kerberoast","T1558.003"}, {"golden ticket","T1558.001"}, {"lateral movement","T1021"}, {"shadow cop","T1490"},
+        {"cookie theft","T1539"}, {"session hijack","T1563"}, {"spearphish","T1566.001"}, {"typosquat","T1583.001"}, {NULL,NULL} };
+    char boost[4][16]; int nb = 0;
+    for (int i = 0; alias[i].w && nb < 4; i++) if (strstr(low, alias[i].w)) snprintf(boost[nb++], sizeof boost[0], "%s", alias[i].id);
+    char words[12][32]; int nw = 0;
+    for (const char *p = low; *p && nw < 12; ) {
+        while (*p && !isalpha((unsigned char)*p)) p++;
+        const char *s = p; while (isalpha((unsigned char)*p)) p++;
+        size_t l = (size_t)(p - s);
+        if (l < 4 || l >= 32) continue;
+        char w[32]; memcpy(w, s, l); w[l] = 0;
+        int skip = 0; for (int i = 0; stop[i]; i++) if (!strcmp(w, stop[i])) skip = 1;
+        /* crude stem so "keyloggers" meets "Keylogging", "encrypting" meets "Encrypted" */
+        static const char *suf[] = { "ers", "ing", "ed", "er", "es", "s", NULL };
+        for (int i = 0; suf[i]; i++) { size_t sl = strlen(suf[i]); if (l > sl + 4 && !strcmp(w + l - sl, suf[i])) { w[l - sl] = 0; break; } }
+        if (!skip) strcpy(words[nw++], w);
+    }
+    static char ent[8192], best[2][8192]; int bs[2] = { 0, 0 };
+    size_t el = 0; int c, prev = '\n', got = 0;
+    best[0][0] = best[1][0] = 0;
+    for (;;) {
+        c = fgetc(f);
+        if (c == EOF || (c == '\n' && prev == '\n')) {
+            ent[el] = 0;
+            if (el) {
+                size_t nl = strcspn(ent, "\n");
+                if (want[0]) {
+                    size_t wl = strlen(want);
+                    if (!strncmp(ent, want, wl) && ent[wl] == ' ') { snprintf(best[0], sizeof best[0], "%s", ent); bs[0] = 99; got = 1; }
+                } else {
+                    char name[256]; size_t k;
+                    for (k = 0; k < nl && k < sizeof name - 1; k++) name[k] = (char)tolower((unsigned char)ent[k]);
+                    name[k] = 0;
+                    int sc = 0;
+                    for (int i = 0; i < nb; i++) { size_t bl = strlen(boost[i]); if (!strncmp(ent, boost[i], bl) && ent[bl] == ' ') sc += 6; }
+                    for (int i = 0; i < nw; i++) if (strstr(name, words[i])) sc += 2;
+                    if (sc) for (int i = 0; i < nw; i++) if (strcasestr(ent + nl, words[i])) sc++;
+                    if (sc > bs[0]) { memcpy(best[1], best[0], sizeof best[0]); bs[1] = bs[0]; snprintf(best[0], sizeof best[0], "%s", ent); bs[0] = sc; }
+                    else if (sc > bs[1]) { snprintf(best[1], sizeof best[1], "%s", ent); bs[1] = sc; }
+                }
+            }
+            el = 0;
+            if (c == EOF || got) break;
+        } else if (el < sizeof ent - 1) ent[el++] = (char)c;
+        prev = c;
+    }
+    fclose(f);
+    if (!bs[0]) return 0;
+    snprintf(out, outsz, "[MITRE ATT&CK] %s:\n%s\n%s%s", want[0] ? "exact entry" : "matching techniques", best[0],
+             !want[0] && bs[1] >= 2 && bs[1] * 2 >= bs[0] ? "\n" : "", !want[0] && bs[1] >= 2 && bs[1] * 2 >= bs[0] ? best[1] : "");
+    return 1;
+}

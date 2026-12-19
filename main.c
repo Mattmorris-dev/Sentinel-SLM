@@ -3438,6 +3438,16 @@ int main(int argc, char **argv) {
                 }
                 fflush(stdout);
                 facts_add(rep);
+            } else if (!strstr(low, "cve") && !strstr(low, "vuln") && !strstr(low, "exploit") && attack_lookup(line, low, g_facts + 3000, 3000)) {
+                static char rep[3000];                  /* ATT&CK technique + MITRE's mitigations */
+                snprintf(rep, sizeof rep, "%s", g_facts + 3000);
+                g_facts[3000] = 0;
+                for (char *p = rep, *e; *p; p = e) {
+                    e = strchr(p, '\n'); e = e ? e + 1 : p + strlen(p);
+                    printf("  \u2502  %.*s", (int)(e - p), p);
+                }
+                printf("\n"); fflush(stdout);
+                facts_add(rep);
             } else if (dict_query(low)) {
                 /* definition printed from the dictionary */
             } else if (strstr(low, "cve") || strstr(low, "vuln") || strstr(low, "exploit")) {
