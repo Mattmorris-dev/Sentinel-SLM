@@ -16,7 +16,8 @@
  * the address you are logged in from are never blocked; PID 1, Sentinel and
  * its parent are never killed; files are moved to quarantine, not deleted, and
  * cron files are backed up before a line is commented out.
- * Test overrides: SLM_AUTHLOG (log file), SLM_GUARD_CRON (colon-separated files),
+ * Test overrides: SLM_AUTHLOG (log file), SLM_GUARD_CRON (colon-separated files), SLM_GUARD_CHECKS
+ * (subset of ssh,procs,net,persist),
  * SLM_QUARANTINE (quarantine dir, default /var/lib/sentinel/quarantine).
  */
 #include <signal.h>
@@ -416,7 +417,11 @@ static void apply_finding(const Finding *f, int yes) {
 /* Run every check and write a plain-text report. Returns the number of findings. */
 static int guard_scan(char *out, size_t outsz) {
     g_nfind = 0;
-    check_ssh(); check_procs(); check_net(); check_persist();
+    const char *only = getenv("SLM_GUARD_CHECKS");   /* e.g. "ssh,persist" (default: every check) */
+    if (!only || strstr(only, "ssh")) check_ssh();
+    if (!only || strstr(only, "proc")) check_procs();
+    if (!only || strstr(only, "net")) check_net();
+    if (!only || strstr(only, "persist")) check_persist();
     size_t o = 0;
 #define GOUT(...) do { if (o < outsz) { int _w = snprintf(out + o, outsz - o, __VA_ARGS__); if (_w > 0) o += (size_t)_w; if (o >= outsz) o = outsz - 1; } } while (0)
     static const char *sevn[] = { "INFO", "WARNING", "CRITICAL" };

@@ -637,7 +637,7 @@ static int decode_report(const char *in, size_t n, char *out, size_t outsz) {
         } else {
             size_t show = y->data.n < 900 ? y->data.n : 900;
             OUT("decoded:\n");
-            for (size_t i = 0; i < show; i++) { int c = y->data.p[i]; OUT("%c", c == '\r' ? ' ' : (c < 32 && c != '\n' && c != '\t') ? '.' : c); }
+            for (size_t i = 0; i < show; i++) { int c = y->data.p[i]; OUT("%c", c == '\r' ? ' ' : ((c < 32 && c != '\n' && c != '\t') || c >= 127) ? '.' : c); }
             OUT("%s\n", y->data.n > show ? " ..." : "");
         }
     }
