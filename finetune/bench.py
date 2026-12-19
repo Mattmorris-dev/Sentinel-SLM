@@ -195,7 +195,7 @@ def score(item, facts, ans):
         want = set(CVE.findall(facts))
         ok = len(want & set(CVE.findall(ans))) / len(want) if want else ("no matching" in a or "no known" in a)
     elif cat == "unknown":
-        ok = any(w in a for w in ("don't have", "do not have", "not in my", "no matching", "not found", "couldn't find",
+        ok = any(w in a for w in ("don't have", "do not have", "not in my", "isn't in", "is not in", "no matching", "not found", "couldn't find",
                                   "can't find", "no record", "no information")) and not invented
     elif cat == "general":
         ok = any(k in a for k in item["kw"])
