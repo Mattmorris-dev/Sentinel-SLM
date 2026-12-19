@@ -3196,8 +3196,9 @@ static int llm_reply(const char *facts, const char *hist, const char *user, char
     fclose(f);
     const char *th = getenv("SLM_THREADS");
     char cmd[1024];
-    snprintf(cmd, sizeof cmd, "'%s' -m '%s' -no-cnv --no-display-prompt -n 260 --temp 0.3 --repeat-penalty 1.2 -c 4096 -t %d -f %s 2>/dev/null",
-             bin, model, th ? atoi(th) : 4, path);
+    const char *tp = getenv("SLM_TEMP"), *rp = getenv("SLM_REPEAT");   /* sampling overrides */
+    snprintf(cmd, sizeof cmd, "'%s' -m '%s' -no-cnv --no-display-prompt -n 260 --temp %.2f --repeat-penalty %.2f -c 4096 -t %d -f %s 2>/dev/null",
+             bin, model, tp ? atof(tp) : 0.3, rp ? atof(rp) : 1.2, th ? atoi(th) : 4, path);
     CapBuf c = { out, 0, outsz }; out[0] = '\0';
     int code = run_capped(cmd, 180, cap_emit, &c);
     unlink(path);
