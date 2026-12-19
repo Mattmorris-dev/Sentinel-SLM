@@ -3123,6 +3123,51 @@ static void cap_emit(void *ctx, const char *b, size_t n) {
 
 #include "tfm.c"                                   /* Sentinel's own transformer engine */
 
+/* First CVE id in s (case-insensitive), upper-cased into id. Returns 1 if found. */
+static int find_cve_id(const char *s, char *id, size_t idsz) {
+    for (const char *p = s; *p; p++) {
+        if (strncasecmp(p, "cve-", 4) || (p > s && isalnum((unsigned char)p[-1]))) continue;
+        const char *q = p + 4; int y = 0, n = 0;
+        while (isdigit((unsigned char)q[y])) y++;
+        if (y != 4 || q[4] != '-') continue;
+        while (isdigit((unsigned char)q[5 + n])) n++;
+        if (n < 4 || (size_t)(9 + n) >= idsz) continue;
+        snprintf(id, idsz, "CVE-%.*s", 5 + n, q);
+        return 1;
+    }
+    return 0;
+}
+
+/* Keyword lookups: make sure every CVE Sentinel found is in the reply. Small
+ * models sometimes stop a list early; any id they skipped is added after the
+ * last "- CVE-" line, with its Name: line from the facts. */
+static void complete_cve_list(const char *facts, char *out, size_t outsz) {
+    if (!strstr(facts, "matching CVEs for")) return;
+    char add[2048]; size_t al = 0; add[0] = '\0';
+    for (const char *p = facts; (p = strstr(p, "CVE-")); p++) {
+        if (p != facts && p[-1] != '\n') continue;      /* entry headers start a line */
+        char id[40];
+        if (!find_cve_id(p, id, sizeof id) || strstr(out, id)) continue;
+        const char *end = strstr(p, "\n\n"), *nm = strstr(p, "\nName: ");
+        char name[300] = "";
+        if (nm && (!end || nm < end)) {
+            nm += 7; size_t k = strcspn(nm, "\n");
+            snprintf(name, sizeof name, ": %.*s", (int)(k < 280 ? k : 280), nm);
+        }
+        int w = snprintf(add + al, sizeof add - al, "\n- %s%s", id, name);
+        if (w < 0 || (size_t)w >= sizeof add - al) break;
+        al += (size_t)w;
+    }
+    if (!al) return;
+    char *last = NULL;
+    for (char *q = out; (q = strstr(q, "\n- CVE-")); q++) last = q;
+    char *at = last ? last + 1 + strcspn(last + 1, "\n") : out + strlen(out);
+    size_t ol = strlen(out);
+    if (ol + al >= outsz) return;
+    memmove(at + al, at, (size_t)(out + ol - at) + 1);
+    memcpy(at, add, al);
+}
+
 static int llm_reply(const char *facts, const char *hist, const char *user, char *out, size_t outsz) {
     const char *tfm = getenv("SLM_TFM");             /* built-in engine: no llama.cpp needed */
     if (tfm && tfm[0]) {
@@ -3358,7 +3403,18 @@ int main(int argc, char **argv) {
             }
             g_facts_on = 0;
             static char llm_hist[3000], llm_out[4096];
+            char asked[40];
+            int llm_on = (getenv("SLM_LLM_BIN") && getenv("SLM_LLM_MODEL")) || getenv("SLM_TFM");
+            if (llm_on && find_cve_id(line, asked, sizeof asked) && !strstr(g_facts, asked)) {
+                /* an id Sentinel has no record of: say so instead of letting the model guess */
+                snprintf(llm_out, sizeof llm_out, "%s isn't in Sentinel's database, so I can't tell you anything "
+                         "reliable about it. Check the ID for typos, or run with SLM_ONLINE=1 to fetch it live.", asked);
+                printf("Sentinel: %s\n", llm_out);
+                fflush(stdout);
+                continue;
+            }
             if (llm_reply(g_facts, llm_hist, line, llm_out, sizeof llm_out)) {
+                complete_cve_list(g_facts, llm_out, sizeof llm_out);
                 printf("Sentinel: %s\n", llm_out);
                 fflush(stdout);
                 /* keep the last couple of turns as ChatML context */
