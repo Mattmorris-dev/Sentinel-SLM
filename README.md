@@ -53,6 +53,9 @@ make && ./start.sh
   malware-analysis notes, and OSINT resources** — with optional **live internet** lookup
   for fresh CVEs (`SLM_ONLINE=1`). Knowledge lives in the corpus (retrieval / RAG), which
   is how the model stays small.
+- 🦠 **Decodes malware and stops live attacks.** `--decode` unwraps obfuscated scripts
+  and maps them to MITRE ATT&CK; `--guard` finds SSH brute force, reverse shells, miners and
+  bad cron jobs, and `--guard --apply` blocks and kills them.
 - 🤖 **Spawns its own sub-agents.** `TASK:` forks a specialist worker
   (cybersecurity / coding / general); `FANOUT: 100` runs up to a hundred at once, each
   sized to the task's difficulty.
@@ -323,6 +326,45 @@ SLM_TFM=sentinel-voice.tfm ./sentinel --chat
 ```
 
 `-fopenmp` uses every core; without it the engine runs on one.
+
+## Malware decoder
+
+```sh
+./sentinel --decode suspicious.ps1        # or pipe it in:  echo '...' | ./sentinel --decode
+```
+
+Peels obfuscation layer by layer: base64 (including PowerShell's UTF-16 `-EncodedCommand`),
+gzip / zlib / raw deflate (`GzipStream`, `DeflateStream`), hex and `\xNN` escapes, `%NN`
+URL encoding, character codes (`fromCharCode`, `[char]NN`), reversed strings and
+single-byte XOR. Hidden Windows/Linux executables are reported with their SHA-256.
+It then lists the indicators (URLs, domains, IPs, hashes, registry keys, paths) and what
+the code does, each mapped to a MITRE ATT&CK technique with a mitigation. Nothing is run.
+In `--chat`, paste a script after "decode this:" and the voice explains the report.
+
+## Live attack guard
+
+```sh
+sudo ./sentinel --guard                   # look for attacks in progress (changes nothing)
+sudo ./sentinel --guard --apply           # stop them; asks before each step (--yes skips asking)
+sudo ./sentinel --guard --watch 60        # keep checking every 60 s and report new findings
+```
+
+Checks for SSH brute force (and a successful login after one), reverse shells,
+crypto-miners, programs running from `/tmp`, `/dev/shm` or memory only, connections to
+typical C2 and mining ports, malicious cron jobs, `/etc/ld.so.preload` hooks, extra UID-0
+accounts and freshly changed `authorized_keys`. With `--apply` it blocks attacker IPs in
+nftables (or iptables), kills malicious processes after saving a copy to
+`/var/lib/sentinel/quarantine`, and comments out bad cron lines after backing the file up.
+It never blocks loopback, private addresses or the address you are logged in from, and never
+kills PID 1 or itself; programs running only from memory are reported but not killed.
+In `--chat`, ask "Is my server under attack?".
+
+## MITRE ATT&CK lookups
+
+`python3 fetch_attack.py` builds `corpus/attack/attack.txt` (706 techniques with MITRE's
+mitigations). In `--chat`, ask "What is T1059.001?" or "How do I stop keyloggers?".
+ATT&CK® data: © The MITRE Corporation. This work is reproduced and distributed with the
+permission of The MITRE Corporation (licence in `corpus/attack/LICENSE.txt`).
 
 ## Optional online advisor (opt-in)
 
