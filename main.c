@@ -28,6 +28,9 @@
  * Build:  gcc -O2 -Wall -o sentinel main.c -lm
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3059,6 +3062,8 @@ static void print_usage(const char *prog) {
 "                            the answers (updates its weights, never its code)\n"
 "  %s --generate [n] [seed]  print n chars from the checkpoint (no training)\n"
 "  (binary) --chat               talk to the model (CVE questions also run a corpus lookup); SLM_TEMP=0.7\n"
+"  (binary) --decode [FILE]      peel malware obfuscation (base64, -enc, gzip, hex, XOR, char codes); list IOCs + ATT&CK\n"
+"  (binary) --guard [--apply] [--watch N]  find live attacks (SSH brute force, reverse shells, miners, bad cron); --apply blocks/kills\n"
 "  (binary) --eval FILE [n]      score the model on FILE: mean loss/char over n chars (default 20000)\n"
 "  (binary) --bpe-train OUT N FILE...  learn N BPE merges from FILE(s) for a -DUSE_BPE build\n"
 "  %s --gradcheck          numerically verify backprop (build tiny first)\n"
@@ -3122,6 +3127,8 @@ static void cap_emit(void *ctx, const char *b, size_t n) {
 }
 
 #include "tfm.c"                                   /* Sentinel's own transformer engine */
+#include "decode.c"                                /* malware decoder (--decode) */
+#include "guard.c"                                 /* live attack guard (--guard) */
 
 /* First CVE id in s (case-insensitive), upper-cased into id. Returns 1 if found. */
 static int find_cve_id(const char *s, char *id, size_t idsz) {
@@ -3260,7 +3267,7 @@ int main(int argc, char **argv) {
             { "--train", 1 }, { "--agent", 1 }, { "--tui", 0 }, { "--serve", 0 },
             { "--quantize", 1 }, { "--sample-quant", 1 }, { "--quantize-train", 1 },
             { "--ask-opus", 1 }, { "--self-study", 0 }, { "--generate", 0 },
-            { "--gradcheck", 0 }, { "--eval", 1 }, { "--chat", 0 }, { "--bpe-train", 3 },
+            { "--gradcheck", 0 }, { "--eval", 1 }, { "--chat", 0 }, { "--decode", 0 }, { "--guard", 0 }, { "--bpe-train", 3 },
             { NULL, 0 } };
         int i = 0;
         while (opts[i].name && strcmp(argv[1], opts[i].name) != 0) i++;
@@ -3372,13 +3379,33 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    /* ---- live attack guard: find attacks in progress, optionally stop them ---- */
+    if (argc >= 2 && strcmp(argv[1], "--guard") == 0) return guard_main(argc, argv);
+
+    /* ---- malware decoder: peel encodings, list indicators and ATT&CK behaviours ---- */
+    if (argc >= 2 && strcmp(argv[1], "--decode") == 0) {
+        FILE *f = argc >= 3 ? fopen(argv[2], "rb") : stdin;
+        if (!f) { perror(argv[2]); return 1; }
+        size_t cap = 4 << 20, n = 0;
+        char *buf = malloc(cap + 1);
+        if (!buf) return 1;
+        n = fread(buf, 1, cap, f);
+        if (f != stdin) fclose(f);
+        buf[n] = 0;
+        static char rep[16384];
+        decode_report(buf, n, rep, sizeof rep);
+        fputs(rep, stdout);
+        free(buf);
+        return 0;
+    }
+
     /* ---- chat: the model reads the conversation so far and writes a reply ---- */
     if (argc >= 2 && strcmp(argv[1], "--chat") == 0) {
         /* with an LLM voice configured the GRU checkpoint is only a fallback */
         if (load_model(CKPT_PATH) != 1 && !(getenv("SLM_LLM_BIN") && getenv("SLM_LLM_MODEL")) && !getenv("SLM_TFM")) {
             fprintf(stderr, "no usable checkpoint '%s'\n", CKPT_PATH); return 1;
         }
-        static char hist[1024], prompt[1400], reply[700], line[512];
+        static char hist[1024], prompt[1400], reply[700], line[8192];
         hist[0] = '\0';
         { const char *sd = getenv("SLM_SEED");   /* varied replies unless a seed is pinned */
           srand(sd ? (unsigned)atoi(sd) : (unsigned)time(NULL) ^ (unsigned)getpid()); }
@@ -3389,11 +3416,29 @@ int main(int argc, char **argv) {
             if (!fgets(line, sizeof line, stdin)) break;
             line[strcspn(line, "\r\n")] = '\0';
             if (!line[0]) continue;
-            char low[512]; size_t i;
+            static char low[8192]; size_t i;
             for (i = 0; line[i] && i < sizeof low - 1; i++) low[i] = (char)tolower((unsigned char)line[i]);
             low[i] = '\0';
             g_facts_len = 0; g_facts[0] = '\0'; g_facts_on = 1;
-            if (dict_query(low)) {
+            if (decode_wanted(line, low)) {
+                static char rep[8192];
+                decode_report(line, strlen(line), rep, sizeof rep);
+                for (char *p = rep, *e; *p; p = e) {       /* show it like other lookups, keep it as facts */
+                    e = strchr(p, '\n'); e = e ? e + 1 : p + strlen(p);
+                    printf("  \u2502  %.*s", (int)(e - p), p);
+                }
+                fflush(stdout);
+                facts_add(rep);
+            } else if (guard_wanted(low)) {
+                static char rep[16384];
+                guard_scan(rep, sizeof rep);
+                for (char *p = rep, *e; *p; p = e) {
+                    e = strchr(p, '\n'); e = e ? e + 1 : p + strlen(p);
+                    printf("  \u2502  %.*s", (int)(e - p), p);
+                }
+                fflush(stdout);
+                facts_add(rep);
+            } else if (dict_query(low)) {
                 /* definition printed from the dictionary */
             } else if (strstr(low, "cve") || strstr(low, "vuln") || strstr(low, "exploit")) {
                 setenv("SLM_AGENT_FACTS", "1", 1);
