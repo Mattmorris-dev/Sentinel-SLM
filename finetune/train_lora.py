@@ -5,7 +5,8 @@
 --resume continues a stopped run from OUT_DIR/lora at step STEP (the last saved step);
 --resume auto reads that step from OUT_DIR/lora/step.txt (saved every 50 steps), or starts fresh.
 --init-lora starts a new round from an earlier adapter (e.g. round 1's lora) instead of from scratch.
---bf16 runs the maths in bfloat16 (about 1.6x faster on CPUs with AMX; weights stay float32).
+--bf16 keeps the frozen base in bfloat16 and runs the maths in it (about 1.6x faster on CPUs with AMX,
+half the memory); the adapter trains in float32 and the final merge is done in float32.
 Loss is computed on the assistant's reply only. Saves the merged model to OUT_DIR/merged
 (convert with llama.cpp's convert_hf_to_gguf.py for llama.cpp / Raspberry Pi use).
 """
@@ -18,8 +19,9 @@ base, data, out = sys.argv[1:4]
 max_min = float(sys.argv[sys.argv.index("--max-minutes") + 1]) if "--max-minutes" in sys.argv else 1e9
 torch.manual_seed(0); random.seed(0)
 torch.set_num_threads(os.cpu_count() or 4)
+BF16 = "--bf16" in sys.argv
 tok = AutoTokenizer.from_pretrained(base)
-model = AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.float32)
+model = AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.bfloat16 if BF16 else torch.float32)
 model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, task_type="CAUSAL_LM",
                        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
 RES = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else "0"
@@ -38,7 +40,6 @@ if START or INIT:                             # continue a stopped run, or start
     set_peft_model_state_dict(model, load_file(os.path.join(INIT or os.path.join(out, "lora"), "adapter_model.safetensors")))
 model.print_trainable_parameters()
 MAXLEN = 640
-BF16 = "--bf16" in sys.argv
 
 
 def loss_of(ids, lab):
@@ -108,6 +109,10 @@ for s in range(START, steps):
             f.write(str(s + 1))
         if (time.time() - t0) / 60 > max_min:
             print("time limit reached"); break
+if BF16:                                      # merge in float32 so small adapter changes aren't rounded away
+    from peft import PeftModel
+    del opt, sched, model
+    model = PeftModel.from_pretrained(AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.float32), os.path.join(out, "lora"))
 merged = model.merge_and_unload()
 merged.save_pretrained(os.path.join(out, "merged"), safe_serialization=True)
 tok.save_pretrained(os.path.join(out, "merged"))
