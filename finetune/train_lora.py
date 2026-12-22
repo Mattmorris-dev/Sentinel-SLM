@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """train_lora.py — LoRA fine-tune SmolLM2 on Sentinel's chat data (CPU is fine, GPU is faster).
 
-  python3 finetune/train_lora.py BASE_DIR DATA_DIR OUT_DIR [--max-minutes M] [--resume STEP] [--init-lora DIR] [--lr LR] [--bf16]
+  python3 finetune/train_lora.py BASE_DIR DATA_DIR OUT_DIR [--max-minutes M] [--resume STEP] [--init-lora DIR] [--lr LR] [--bf16] [--merge-only]
 --resume continues a stopped run from OUT_DIR/lora at step STEP (the last saved step);
 --resume auto reads that step from OUT_DIR/lora/step.txt (saved every 50 steps), or starts fresh.
 --init-lora starts a new round from an earlier adapter (e.g. round 1's lora) instead of from scratch.
@@ -21,6 +21,13 @@ torch.manual_seed(0); random.seed(0)
 torch.set_num_threads(os.cpu_count() or 4)
 BF16 = "--bf16" in sys.argv
 tok = AutoTokenizer.from_pretrained(base)
+if "--merge-only" in sys.argv:                # OUT_DIR/lora + base -> OUT_DIR/merged, in float32 so small changes aren't rounded away
+    from peft import PeftModel
+    m = AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.float32)
+    m = PeftModel.from_pretrained(m, os.path.join(out, "lora")).merge_and_unload()
+    m.save_pretrained(os.path.join(out, "merged"), safe_serialization=True)
+    tok.save_pretrained(os.path.join(out, "merged"))
+    print("saved", os.path.join(out, "merged")); sys.exit(0)
 model = AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.bfloat16 if BF16 else torch.float32)
 model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, task_type="CAUSAL_LM",
                        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
@@ -109,10 +116,11 @@ for s in range(START, steps):
             f.write(str(s + 1))
         if (time.time() - t0) / 60 > max_min:
             print("time limit reached"); break
-if BF16:                                      # merge in float32 so small adapter changes aren't rounded away
-    from peft import PeftModel
-    del opt, sched, model
-    model = PeftModel.from_pretrained(AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.float32), os.path.join(out, "lora"))
+if BF16:                                      # merge in a fresh process: two copies of the model may not fit in memory
+    if s + 1 < steps:
+        print("not finished: rerun with --resume auto"); sys.exit(0)
+    sys.stdout.flush()
+    os.execv(sys.executable, [sys.executable, "-I", os.path.abspath(__file__), base, data, out, "--merge-only"])
 merged = model.merge_and_unload()
 merged.save_pretrained(os.path.join(out, "merged"), safe_serialization=True)
 tok.save_pretrained(os.path.join(out, "merged"))
