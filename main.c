@@ -3217,6 +3217,17 @@ static int llm_reply(const char *facts, const char *hist, const char *user, char
     return code == 0 && n > 0;
 }
 
+/* "What is a zero-day vulnerability?" asks for a definition, not a product search:
+ * looking it up only feeds the model unrelated CVEs. A named CVE or a product
+ * ("a vulnerability in nginx") still gets looked up. */
+static int concept_question(const char *low) {
+    static const char *pre[] = { "what is a ", "what is an ", "what's a ", "what's an ", "explain what a ", "explain what an ", NULL };
+    static const char *about[] = { "cve-", " in ", " for ", " affecting ", " on ", NULL };
+    for (int i = 0; about[i]; i++) if (strstr(low, about[i])) return 0;
+    for (int i = 0; pre[i]; i++) if (strncmp(low, pre[i], strlen(pre[i])) == 0) return 1;
+    return 0;
+}
+
 static int dict_query(const char *low) {
     static const char *pre[] = { "define ", "definition of ", "meaning of ", "what does ", "what is the meaning of ", NULL };
     const char *w = NULL;
@@ -3450,6 +3461,8 @@ int main(int argc, char **argv) {
                 facts_add(rep);
             } else if (dict_query(low)) {
                 /* definition printed from the dictionary */
+            } else if (concept_question(low)) {
+                /* the model explains it from what it learned */
             } else if (strstr(low, "cve") || strstr(low, "vuln") || strstr(low, "exploit")) {
                 setenv("SLM_AGENT_FACTS", "1", 1);
                 char task[600];                        /* "exploits for X" -> a CVE corpus search, not recon */
