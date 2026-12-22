@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """train_lora.py — LoRA fine-tune SmolLM2 on Sentinel's chat data (CPU is fine, GPU is faster).
 
-  python3 finetune/train_lora.py BASE_DIR DATA_DIR OUT_DIR [--max-minutes M] [--resume STEP] [--init-lora DIR] [--lr LR]
+  python3 finetune/train_lora.py BASE_DIR DATA_DIR OUT_DIR [--max-minutes M] [--resume STEP] [--init-lora DIR] [--lr LR] [--bf16]
 --resume continues a stopped run from OUT_DIR/lora at step STEP (the last saved step);
 --resume auto reads that step from OUT_DIR/lora/step.txt (saved every 50 steps), or starts fresh.
 --init-lora starts a new round from an earlier adapter (e.g. round 1's lora) instead of from scratch.
+--bf16 runs the maths in bfloat16 (about 1.6x faster on CPUs with AMX; weights stay float32).
 Loss is computed on the assistant's reply only. Saves the merged model to OUT_DIR/merged
 (convert with llama.cpp's convert_hf_to_gguf.py for llama.cpp / Raspberry Pi use).
 """
@@ -37,6 +38,12 @@ if START or INIT:                             # continue a stopped run, or start
     set_peft_model_state_dict(model, load_file(os.path.join(INIT or os.path.join(out, "lora"), "adapter_model.safetensors")))
 model.print_trainable_parameters()
 MAXLEN = 640
+BF16 = "--bf16" in sys.argv
+
+
+def loss_of(ids, lab):
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=BF16):
+        return model(input_ids=ids[None], labels=lab[None]).loss
 
 
 def encode(ex):
@@ -69,7 +76,7 @@ def eval_loss():
     model.eval(); tot = n = 0
     with torch.no_grad():
         for ids, lab in ev:
-            l = model(input_ids=ids[None], labels=lab[None]).loss
+            l = loss_of(ids, lab)
             k = int((lab != -100).sum()); tot += l.item() * k; n += k
     model.train()
     return tot / max(n, 1)
@@ -86,7 +93,7 @@ t0 = time.time(); model.train(); run = 0.0
 for s in range(START, steps):
     batch = train[s * ACC:(s + 1) * ACC]
     for ids, lab in batch:
-        loss = model(input_ids=ids[None], labels=lab[None]).loss / len(batch)
+        loss = loss_of(ids, lab) / len(batch)
         loss.backward(); run += loss.item()
     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     opt.step(); sched.step(); opt.zero_grad()
