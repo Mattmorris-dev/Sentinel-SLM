@@ -3296,6 +3296,8 @@ static int code_example(const char *user) {
     for (const char *p = strchr(user, '('); p && !want[0]; p = strchr(p + 1, '(')) {     /* name(args): the function they want */
         const char *b = p; while (b > user && ident_char(b[-1])) b--;
         if (b < p && p - b < (int)sizeof want && !isdigit((unsigned char)*b)) snprintf(want, sizeof want, "%.*s", (int)(p - b), b);
+        char pat[68]; snprintf(pat, sizeof pat, " %s ", want);
+        if (strstr(" len print range sum max min sorted set list dict tuple str int float bool open input abs round map zip filter any all O log ", pat)) want[0] = '\0';
     }
     if (want[0]) nq = code_words(want, strlen(want), 2, q, nq);
     char *buf = NULL; long sz = 0;

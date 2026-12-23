@@ -72,7 +72,7 @@ def main():
                     for w in words(fn):
                         c[w] += 3
                     idx = " ".join([str(sum(c.values()))] + [f"{w}={k}" for w, k in c.items()])
-                    f.write(f"\x1e{fn}\t{idx}\n{' '.join(q[:500].split())}\x1f{code}\n")
+                    f.write(f"\x1e{fn}\t{idx}\n{' '.join(q[:300].split())}\x1f{code}\n")
     print(f"{n} solved problems -> {out}")
 
 
