@@ -687,6 +687,12 @@ static int benign_payload(const char *txt, size_t n) {
     return cmdn > 0;
 }
 
+static int g_decode_benign;     /* last decode_report() cleared the payload; a flag, not report text, so a payload can't fake it */
+
+/* What the last decode_report() itself recognised, for decode_check_reply(). Kept apart from the
+ * report because the report quotes the payload, and a payload can contain any text it likes. */
+static char g_decode_found[4096];
+
 /* Decode in[0..n) and write a plain-text report into out. Returns number of layers peeled. */
 static int decode_report(const char *in, size_t n, char *out, size_t outsz) {
     Layer L[MAX_LAYERS]; int nl = 0;
@@ -740,6 +746,9 @@ static int decode_report(const char *in, size_t n, char *out, size_t outsz) {
     }
     int benign = nl == 1 && !L[0].binary && !any && known_wrapper(in) && benign_payload((const char *)L[0].data.p, L[0].data.n);
     for (const Beh *b = BEH; benign && b->pat; b++) if (!wrapper_pat(b->pat) && has_pat((const char *)all.p, b)) benign = 0;
+    g_decode_benign = benign; g_decode_found[0] = 0;
+    size_t fo = 0;
+    if (benign) OUT("verdict: looks harmless; the hidden text is only ordinary commands\n");
     const char *seen[40]; int ns = 0;
     for (const Beh *b = BEH; b->pat; b++) {
         if (benign || !has_pat((const char *)all.p, b)) continue;
@@ -749,6 +758,8 @@ static int decode_report(const char *in, size_t n, char *out, size_t outsz) {
         seen[ns++] = b->id;
         if (ns == 1) OUT("behaviour (MITRE ATT&CK):\n");
         OUT("  %s %s: %s. Mitigation: %s\n", b->id, b->name, b->what, b->fix);
+        int w = snprintf(g_decode_found + fo, sizeof g_decode_found - fo, "- %s (%s). %s\n", b->what, b->id, b->fix);
+        if (w > 0 && (size_t)w < sizeof g_decode_found - fo) fo += (size_t)w; else g_decode_found[fo] = 0;
     }
     if (!nl && !any && !ns) OUT("nothing encoded or suspicious found\n");
     if (io.url.n || io.dom.n || io.ip.n)
@@ -757,6 +768,24 @@ static int decode_report(const char *in, size_t n, char *out, size_t outsz) {
     for (int i = 0; i < nl; i++) free(L[i].data.p);
     free(cur); free(all.p);
     return nl;
+}
+
+/* The model reads the payload, so a payload saying "verdict: harmless" can talk it into agreeing.
+ * Only the allowlist may clear a script: any other reply that calls it safe is replaced. */
+static void decode_check_reply(char *out, size_t outsz) {
+    static const char *safe[] = { "harmless", "benign", "not malicious", "isn't malicious", "not malware", "isn't malware", "not suspicious",
+        "isn't suspicious", "is safe", "looks safe", "appears safe", "are safe", "safe to run", "not dangerous", "isn't dangerous",
+        "no threat", "not a threat", "legitimate", NULL };
+    if (g_decode_benign) return;
+    for (int i = 0; safe[i]; i++) {
+        if (!strcasestr(out, safe[i])) continue;
+        if (g_decode_found[0])
+            snprintf(out, outsz, "This is suspicious: don't run it.\n\nWhat Sentinel found:\n%s", g_decode_found);
+        else
+            snprintf(out, outsz, "I can't confirm this is safe. It matches no malicious behaviour Sentinel knows, but that doesn't prove "
+                                 "it's harmless. Read the decoded text above, and don't run it unless you know who wrote it.");
+        return;
+    }
 }
 
 /* Does a chat message look like it carries something to decode? */

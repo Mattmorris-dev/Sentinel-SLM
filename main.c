@@ -3176,6 +3176,18 @@ static void complete_cve_list(const char *facts, char *out, size_t outsz) {
     memcpy(at, add, al);
 }
 
+/* A small model can get stuck repeating one line: cut the reply where that starts. */
+static void cut_loop(char *out) {
+    char *prev = NULL; size_t pl = 0; int same = 0;
+    for (char *l = out; *l; ) {
+        size_t n = strcspn(l, "\n");
+        if (n > 3 && n == pl && !memcmp(l, prev, n)) {
+            if (++same == 3) { prev[pl] = '\0'; return; }     /* 4 in a row: keep one */
+        } else { prev = l; pl = n; same = 0; }
+        l += n; if (*l) l++;
+    }
+}
+
 static int llm_reply(const char *facts, const char *hist, const char *user, char *out, size_t outsz) {
     const char *tfm = getenv("SLM_TFM");             /* built-in engine: no llama.cpp needed */
     if (tfm && tfm[0]) {
@@ -3208,13 +3220,19 @@ static int llm_reply(const char *facts, const char *hist, const char *user, char
     snprintf(cmd, sizeof cmd, "'%s' -m '%s' -no-cnv --no-display-prompt -n 600 --temp %.2f --repeat-penalty %.2f -c 4096 -t %d -f %s 2>/dev/null",
              bin, model, tp ? atof(tp) : 0.0, rp ? atof(rp) : 1.0, th ? atoi(th) : 4, path);
     CapBuf c = { out, 0, outsz }; out[0] = '\0';
-    int code = run_capped(cmd, 180, cap_emit, &c);
+    const char *ts = getenv("SLM_LLM_TIMEOUT");
+    int code = run_capped(cmd, ts && atoi(ts) > 0 ? atoi(ts) : 300, cap_emit, &c);
     unlink(path);
     char *e = strstr(out, "[end of text]"); if (e) *e = '\0';
     size_t n = strlen(out);
     while (n && isspace((unsigned char)out[n - 1])) out[--n] = '\0';
     size_t lead = strspn(out, " \t\r\n");
     if (lead) memmove(out, out + lead, n - lead + 1), n -= lead;
+    cut_loop(out); n = strlen(out);
+    if (code == 124 && n > 0) {                          /* slow machine: keep what was written instead of dropping it */
+        snprintf(out + n, outsz - n, "\n(Stopped at the time limit; set SLM_LLM_TIMEOUT to allow more seconds.)");
+        return 1;
+    }
     return code == 0 && n > 0;
 }
 
@@ -3431,7 +3449,8 @@ int main(int argc, char **argv) {
             static char low[8192]; size_t i;
             for (i = 0; line[i] && i < sizeof low - 1; i++) low[i] = (char)tolower((unsigned char)line[i]);
             low[i] = '\0';
-            g_facts_len = 0; g_facts[0] = '\0'; g_facts_on = 1;
+            g_facts_len = 0; g_facts[0] = '\0'; g_facts_on = 1; g_decode_benign = 0;
+            int decoded = 0;
             if (decode_wanted(line, low)) {
                 static char rep[8192];
                 decode_report(line, strlen(line), rep, sizeof rep);
@@ -3441,6 +3460,16 @@ int main(int argc, char **argv) {
                 }
                 fflush(stdout);
                 facts_add(rep);
+                decoded = 1;
+                if (g_decode_benign) {                     /* the allowlist decided: don't let the model second-guess it */
+                    const char *d = strstr(rep, "\ndecoded:\n"), *v = strstr(rep, "\nverdict: ");
+                    int dl = d && v && v > d + 10 ? (int)(v - d - 10) : 0;
+                    printf("Sentinel: This looks harmless. Sentinel removed 1 layer of base64 encoding.\n\nDecoded, it reads:\n```\n%.*s\n```\n\n"
+                           "It only runs ordinary commands. If you don't know who put it there, find out why it was encoded.\n", dl, d ? d + 10 : "");
+                    fflush(stdout);
+                    g_facts_on = 0;
+                    continue;
+                }
             } else if (guard_wanted(low)) {
                 static char rep[16384];
                 guard_scan(rep, sizeof rep);
@@ -3485,6 +3514,7 @@ int main(int argc, char **argv) {
             }
             if (llm_reply(g_facts, llm_hist, line, llm_out, sizeof llm_out)) {
                 complete_cve_list(g_facts, llm_out, sizeof llm_out);
+                if (decoded) decode_check_reply(llm_out, sizeof llm_out);
                 printf("Sentinel: %s\n", llm_out);
                 fflush(stdout);
                 /* keep the last couple of turns as ChatML context */
@@ -3496,6 +3526,7 @@ int main(int argc, char **argv) {
             }
             snprintf(prompt, sizeof prompt, "%sUser: %s\nSentinel:", hist, line);
             chat_reply(prompt, reply, sizeof reply, 400);
+            if (decoded) decode_check_reply(reply, sizeof reply);
             printf("Sentinel:%s\n", reply);
             fflush(stdout);
             /* keep the tail of the conversation as context for the next turn */
