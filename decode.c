@@ -213,14 +213,14 @@ static int b64v(int c) {
     return -1;
 }
 static int b64_decode(const char *s, size_t n, DBuf *out) {
-    int acc = 0, bits = 0;
+    unsigned acc = 0; int bits = 0;
     for (size_t i = 0; i < n; i++) {
         int c = (unsigned char)s[i];
         if (c == '=' ) break;
         if (isspace(c) || c == '"' || c == '\'') continue;
         int v = b64v(c);
         if (v < 0) return 0;
-        acc = (acc << 6) | v; bits += 6;
+        acc = (acc << 6) | (unsigned)v; bits += 6;
         if (bits >= 8) { bits -= 8; if (!db_put(out, (acc >> bits) & 0xff)) return 0; }
     }
     return out->n > 0;
@@ -599,6 +599,94 @@ static int has_pat(const char *t, const Beh *b) {
     return 0;
 }
 
+/* ---------------- harmless payloads ----------------
+ * Base64 around an ordinary command is odd, not malicious. Clearing it is an allowlist, never
+ * "no bad pattern matched": the whole input must be one known wrapper (plus prose around it), and
+ * every command inside must be on the short list below. Anything else keeps its behaviour lines. */
+static int wrapper_pat(const char *p) {
+    static const char *w[] = { "-encodedcommand", "-enc", "invoke-expression", "iex", "frombase64string", "base64 -d", "base64 --decode",
+                               "b64decode", "atob(", "eval(", "exec(", "| sh", "| bash", "|sh", "|bash", NULL };
+    for (int i = 0; w[i]; i++) if (!strcmp(p, w[i])) return 1;
+    return 0;
+}
+static int known_wrapper(const char *in) {
+#define B64 "[A-Za-z0-9+/]{8,}={0,2}"
+#define SP "[ ]*"
+    static const char *re[] = {
+        "(eval|exec)\\(atob\\([\"']" B64 "[\"']\\)\\);?",
+        "echo[ ]+[\"']?" B64 "[\"']?" SP "\\|" SP "base64[ ]+(-d|--decode|-D)" SP "\\|" SP "(sh|bash)",
+        "(sh|bash)[ ]+-c[ ]+\"\\$\\(echo[ ]+[\"']?" B64 "[\"']?" SP "\\|" SP "base64[ ]+(-d|--decode|-D)\\)\"",
+        "python3?[ ]+-c[ ]+\"exec\\(__import__\\('base64'\\)\\.b64decode\\('" B64 "'\\)\\)\"",
+        "powershell(\\.exe)?([ ]+-(nop|noprofile|noni|noninteractive))*[ ]+-(e|enc|encodedcommand)[ ]+" B64,
+        NULL };
+#undef B64
+#undef SP
+    for (int i = 0; re[i]; i++) {
+        regex_t r; regmatch_t m;
+        if (regcomp(&r, re[i], REG_EXTENDED | REG_ICASE)) continue;
+        int hit = regexec(&r, in, 1, &m, 0) == 0;
+        regfree(&r);
+        if (!hit) continue;
+        /* "sh evil.sh echo ... | sh" and "... | sh -c x" run something else, so: nothing after the wrapper
+         * but closing punctuation, and before it only a question or label ("What does this do?", "decode this:"). */
+        if (in[m.rm_eo + strspn(in + m.rm_eo, " \t\r\n?.!")]) return 0;
+        size_t pre = (size_t)m.rm_so;
+        for (size_t k = 0; k < pre; k++) if (!isalnum((unsigned char)in[k]) && !strchr(" ,.:?!'-", in[k])) return 0;
+        while (pre && in[pre - 1] == ' ') pre--;
+        if (pre && in[pre - 1] != ':' && in[pre - 1] != '?' && !(pre == 6 && !strncasecmp(in, "decode", 6))) return 0;
+        return 1;
+    }
+    return 0;
+}
+static int benign_payload(const char *txt, size_t n) {
+    static const char *cmds[] = { "echo", "printf", "ls", "dir", "pwd", "date", "uptime", "df", "du", "free", "head", "tail", "wc",
+        "get-process", "get-date", "get-service", "get-childitem", "sort-object", "select-object", "format-table", "format-list",
+        "measure-object", "write-host", "write-output", NULL };
+    static const char *touchy[] = { "/etc", ".ssh", "/dev", "/root", "/proc", "passw", "shadow", "id_rsa", ".aws", ".gnupg", "cookie", "token", "secret",
+        "credential", "wallet", "http", "-computername", "--", " -x", "xf", NULL };
+    char t[600];
+    if (!n || n >= sizeof t || memchr(txt, 0, n)) return 0;
+    size_t o = 0;
+    for (size_t i = 0; i < n; ) {                        /* "$(date +%F)" is a plain timestamp */
+        if (!strncmp(txt + i, "$(date", 6)) {
+            size_t j = i + 6; while (j < n && (isalnum((unsigned char)txt[j]) || strchr(" +%_:-", txt[j]))) j++;
+            if (j < n && txt[j] == ')') { t[o++] = 'D'; i = j + 1; continue; }
+        }
+        t[o++] = (char)tolower((unsigned char)txt[i++]);
+    }
+    t[o] = 0;
+    for (size_t i = 0; i < o; i++) if ((unsigned char)t[i] >= 127 || strchr("`{}<>&$\\", t[i])) return 0;
+    for (int i = 0; touchy[i]; i++) if (strstr(t, touchy[i])) return 0;
+    int cmdn = 0;
+    for (char *sv = NULL, *s = strtok_r(t, ";|\r\n", &sv); s; s = strtok_r(NULL, ";|\r\n", &sv)) {
+        while (isspace((unsigned char)*s)) s++;
+        size_t l = strlen(s); while (l && isspace((unsigned char)s[l - 1])) s[--l] = 0;
+        if (!l) continue;
+        cmdn++;
+        const char *op = strchr(s, '(');
+        if (!strncmp(s, "console.log(", 12) || !strncmp(s, "print(", 6)) {      /* prints a value, calls nothing else */
+            if (strchr(op + 1, '(') || strchr(op, '=') || strchr(s, ')') != s + l - 1) return 0;
+            continue;
+        }
+        if (op) return 0;
+        if (!strncmp(s, "document.title", 14)) {        /* only a quoted literal may be assigned */
+            const char *v = s + 14; v += strspn(v, " "); if (*v++ != '=') return 0;
+            v += strspn(v, " ");
+            if ((*v != '\'' && *v != '"') || strchr(v + 1, *v) != s + l - 1) return 0;
+            continue;
+        }
+        if (!strncmp(s, "tar -c", 6)) {                 /* create only, one option word: tar -I / -F can run programs */
+            const char *v = s + 6 + strspn(s + 6, "zvjf");
+            if (*v != ' ' || strstr(v, " -")) return 0;
+            continue;
+        }
+        int ok = 0;
+        for (int i = 0; cmds[i] && !ok; i++) { size_t c = strlen(cmds[i]); ok = !strncmp(s, cmds[i], c) && (!s[c] || s[c] == ' '); }
+        if (!ok) return 0;
+    }
+    return cmdn > 0;
+}
+
 /* Decode in[0..n) and write a plain-text report into out. Returns number of layers peeled. */
 static int decode_report(const char *in, size_t n, char *out, size_t outsz) {
     Layer L[MAX_LAYERS]; int nl = 0;
@@ -650,9 +738,11 @@ static int decode_report(const char *in, size_t n, char *out, size_t outsz) {
         if (!any) { OUT("indicators:\n"); any = 1; }
         OUT("  %s: %s\n", groups[g].name, groups[g].l->v[i]);
     }
+    int benign = nl == 1 && !L[0].binary && !any && known_wrapper(in) && benign_payload((const char *)L[0].data.p, L[0].data.n);
+    for (const Beh *b = BEH; benign && b->pat; b++) if (!wrapper_pat(b->pat) && has_pat((const char *)all.p, b)) benign = 0;
     const char *seen[40]; int ns = 0;
     for (const Beh *b = BEH; b->pat; b++) {
-        if (!has_pat((const char *)all.p, b)) continue;
+        if (benign || !has_pat((const char *)all.p, b)) continue;
         int dup = 0;
         for (int i = 0; i < ns; i++) if (!strcmp(seen[i], b->id)) dup = 1;
         if (dup || ns >= 40) continue;
