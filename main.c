@@ -3236,7 +3236,8 @@ static const char *fixed_answer(const char *low) {
 }
 
 /* ---- solved-problem lookup: before writing Python, find a similar tested solution (corpus/code-lib.txt, made by
- * finetune/build_codelib.py) and show it to the model. SLM_CODELIB=path uses another file; SLM_CODELIB=0 turns it off. */
+ * finetune/build_codelib.py) and show it to the model. Off unless SLM_CODELIB=path is set: it helped on two test sets but
+ * hurt on 40 fresh tasks, because the model copies near-misses instead of adapting them. */
 static char g_example[2600];                                 /* for the next llm_reply; empty = none */
 #define CW_MAX 64
 typedef struct { char w[24]; int n; } CodeWord;
@@ -3286,8 +3287,8 @@ static int python_wanted(const char *low) {
 static int code_example(const char *user) {
     g_example[0] = '\0';
     const char *path = getenv("SLM_CODELIB");
-    if (path && !strcmp(path, "0")) return 0;
-    FILE *f = fopen(path && path[0] ? path : "corpus/code-lib.txt", "rb");
+    if (!path || !path[0]) return 0;
+    FILE *f = fopen(path, "rb");
     if (!f) return 0;
     static CodeWord q[CW_MAX];
     int nq = code_words(user, strlen(user), 1, q, 0);
