@@ -3235,6 +3235,130 @@ static const char *fixed_answer(const char *low) {
     return NULL;
 }
 
+/* ---- solved-problem lookup: before writing Python, find a similar tested solution (corpus/code-lib.txt, made by
+ * finetune/build_codelib.py) and show it to the model. SLM_CODELIB=path uses another file; SLM_CODELIB=0 turns it off. */
+static char g_example[2600];                                 /* for the next llm_reply; empty = none */
+#define CW_MAX 64
+typedef struct { char w[24]; int n; } CodeWord;
+
+/* Lowercase words and numbers, camelCase split, common words dropped, endings trimmed. Must match words() in build_codelib.py. */
+static int code_words(const char *t, size_t len, int weight, CodeWord *q, int nq) {
+    static const char *stop = " a an the of to in and or that is are write python function returns return given takes from for with by it as if on be "
+        "this which your task you should using use such like c def str int list bool each its into will has have not input output example true false ";
+    for (size_t i = 0; i < len; ) {
+        unsigned char c = (unsigned char)t[i];
+        if (!isascii(c) || !isalnum(c)) { i++; continue; }
+        char w[24], pat[28]; int n = 0, digit = isdigit(c) != 0; size_t j = i;
+        for (; j < len && isascii((unsigned char)t[j]) && (digit ? isdigit((unsigned char)t[j]) : isalpha((unsigned char)t[j])); j++) {
+            if (!digit && j > i && isupper((unsigned char)t[j]) && islower((unsigned char)t[j - 1])) break;
+            if (n < (int)sizeof w - 1) w[n++] = (char)tolower((unsigned char)t[j]);
+        }
+        w[n] = '\0'; i = j;
+        snprintf(pat, sizeof pat, " %s ", w);
+        if (strstr(stop, pat)) continue;
+        if (n > 4) {
+            if (!strcmp(w + n - 3, "ing")) w[n - 3] = '\0';
+            else if (!strcmp(w + n - 2, "ed") || !strcmp(w + n - 2, "es")) w[n - 2] = '\0';
+            else if (w[n - 1] == 's') w[n - 1] = '\0';
+        }
+        int k = 0;
+        while (k < nq && strcmp(q[k].w, w)) k++;
+        if (k == nq) { if (nq == CW_MAX) continue; snprintf(q[nq].w, sizeof q[nq].w, "%s", w); q[nq++].n = 0; }
+        q[k].n += weight;
+    }
+    return nq;
+}
+
+static int ident_char(int c) { return isalnum((unsigned char)c) || c == '_'; }
+
+/* Does this question ask for Python code? A bare "write a function" counts; any other language named does not. */
+static int python_wanted(const char *low) {
+    static const char *other[] = { "c++", "c#", "java", "rust", "golang", "bash", "shell", "sql", "php", "ruby", "perl", "swift", "kotlin", "typescript",
+                                   "powershell", "assembly", "html", "css", "yara", "lua", "scala", "haskell", " in c", " c function", " c program", " in go", " go function", NULL };
+    if (!strstr(low, "write") && !strstr(low, "implement") && !strstr(low, "create") && !strstr(low, "code") && !strstr(low, "make") && !strstr(low, "give me")) return 0;
+    if (strstr(low, "python")) return 1;
+    if (!strstr(low, "function")) return 0;
+    for (int i = 0; other[i]; i++) if (strstr(low, other[i])) return 0;
+    return 1;
+}
+
+/* Fill g_example with the best match, its function renamed to the one the user asked for. Returns 1 on a good match. */
+static int code_example(const char *user) {
+    g_example[0] = '\0';
+    const char *path = getenv("SLM_CODELIB");
+    if (path && !strcmp(path, "0")) return 0;
+    FILE *f = fopen(path && path[0] ? path : "corpus/code-lib.txt", "rb");
+    if (!f) return 0;
+    static CodeWord q[CW_MAX];
+    int nq = code_words(user, strlen(user), 1, q, 0);
+    char want[64] = "";
+    for (const char *p = strchr(user, '('); p && !want[0]; p = strchr(p + 1, '(')) {     /* name(args): the function they want */
+        const char *b = p; while (b > user && ident_char(b[-1])) b--;
+        if (b < p && p - b < (int)sizeof want && !isdigit((unsigned char)*b)) snprintf(want, sizeof want, "%.*s", (int)(p - b), b);
+    }
+    if (want[0]) nq = code_words(want, strlen(want), 2, q, nq);
+    char *buf = NULL; long sz = 0;
+    if (fseek(f, 0, SEEK_END) == 0 && (sz = ftell(f)) > 0 && sz < 256L << 20 && (buf = malloc((size_t)sz + 1))) {
+        rewind(f);
+        if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); buf = NULL; }
+    }
+    fclose(f);
+    if (!buf || !nq) { free(buf); return 0; }
+    buf[sz] = '\0';
+    int nd = 0, best = -1;
+    for (char *p = buf; (p = strchr(p, '\x1e')); p++) nd++;
+    unsigned char *tf = calloc((size_t)nd + 1, (size_t)nq);       /* how often each question word is in each entry */
+    int *dl = calloc((size_t)nd + 1, sizeof *dl); char **rec = calloc((size_t)nd + 1, sizeof *rec);
+    if (!tf || !dl || !rec) { free(tf); free(dl); free(rec); free(buf); return 0; }
+    int df[CW_MAX] = { 0 }; double av = 0, top = 0, bs = 0;
+    int d = 0;
+    for (char *p = buf; d < nd && (p = strchr(p, '\x1e')); d++) {
+        rec[d] = ++p;
+        char *nl = strchr(p, '\n'), *x = strchr(p, '\t');
+        if (!nl || !x || x > nl) { rec[d] = NULL; continue; }
+        dl[d] = atoi(x + 1); av += dl[d];
+        for (x = strchr(x, ' '); x && x < nl; x = strchr(x, ' ')) {
+            char *eq = strchr(++x, '=');
+            if (!eq || eq > nl) break;
+            for (int k = 0; k < nq; k++)
+                if (q[k].w[0] == *x && !strncmp(q[k].w, x, (size_t)(eq - x)) && !q[k].w[eq - x]) { int c = atoi(eq + 1); tf[(size_t)d * nq + k] = (unsigned char)(c > 255 ? 255 : c); df[k]++; break; }
+        }
+    }
+    av = nd && av > 0 ? av / nd : 1;
+    double idf[CW_MAX];
+    for (int k = 0; k < nq; k++) { idf[k] = log(1 + (nd - df[k] + .5) / (df[k] + .5)); top += q[k].n * idf[k] * 2.2; }
+    for (d = 0; d < nd; d++) {
+        double s = 0;
+        for (int k = 0; k < nq; k++) { int c = tf[(size_t)d * nq + k]; if (c) s += q[k].n * idf[k] * c * 2.2 / (c + 1.2 * (.25 + .75 * dl[d] / av)); }
+        if (rec[d] && s > bs) { bs = s; best = d; }
+    }
+    int ok = 0;
+    if (best >= 0 && bs >= 0.3 * top) {
+        char *nm = rec[best], *prob = strchr(nm, '\n') + 1, *code = strchr(prob, '\x1f'), *end = strchr(nm, '\x1e');
+        if (end) *end = '\0';
+        if (code && (!end || code < end)) {
+            size_t nl = strcspn(nm, "\t"); *code++ = '\0';
+            nm[nl] = '\0';
+            int ren = want[0] && nl && strcmp(want, nm);           /* rename, unless their name already means something else in it */
+            size_t wl = strlen(want);
+            for (char *p = code; ren && (p = strstr(p, want)); p += wl) if ((p == code || !ident_char(p[-1])) && !ident_char(p[wl])) ren = 0;
+            size_t o = (size_t)snprintf(g_example, sizeof g_example, "Problem: %s\n```python\n", prob);
+            for (char *p = code; *p && o + wl + 8 < sizeof g_example; )
+                if (ren && !strncmp(p, nm, nl) && (p == code || !ident_char(p[-1])) && !ident_char(p[nl])) { memcpy(g_example + o, want, wl); o += wl; p += nl; }
+                else g_example[o++] = *p++;
+            while (o && g_example[o - 1] == '\n') o--;
+            snprintf(g_example + o, sizeof g_example - o, "\n```\n");
+            printf("  \u2502  similar solved problem: %s\n", nm);
+            ok = 1;
+        }
+    }
+    free(tf); free(dl); free(rec); free(buf);
+    return ok;
+}
+
+#define EXAMPLE_INTRO " Here is a tested solution to a similar problem. Reuse what fits, but follow the user's request exactly, " \
+                      "including the function name, arguments and return value:\n"
+
 static int llm_reply(const char *facts, const char *hist, const char *user, char *out, size_t outsz) {
     const char *tfm = getenv("SLM_TFM");             /* built-in engine: no llama.cpp needed */
     if (tfm && tfm[0]) {
@@ -3242,10 +3366,10 @@ static int llm_reply(const char *facts, const char *hist, const char *user, char
         static char pr[16384];
         snprintf(pr, sizeof pr, "<|im_start|>system\nYou are Sentinel, a friendly, concise security assistant. "
                  "Answer in clear modern English, in a few short sentences or a short list. "
-                 "To fix a vulnerability, tell the user to upgrade to a fixed version named in the facts or apply the listed action; never invent commands.%s%s"
+                 "To fix a vulnerability, tell the user to upgrade to a fixed version named in the facts or apply the listed action; never invent commands.%s%s%s%s"
                  "<|im_end|>\n%s<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
                  facts && facts[0] ? " Use these facts from Sentinel's database; do not invent CVE ids, versions or dates:\n" : "",
-                 facts && facts[0] ? facts : "", hist, user);
+                 facts && facts[0] ? facts : "", g_example[0] ? EXAMPLE_INTRO : "", g_example, hist, user);
         return tfm_generate(pr, out, outsz, 260, 0.3f) && out[0];
     }
     const char *bin = getenv("SLM_LLM_BIN"), *model = getenv("SLM_LLM_MODEL");
@@ -3259,6 +3383,7 @@ static int llm_reply(const char *facts, const char *hist, const char *user, char
                "To fix a vulnerability, tell the user to upgrade to a fixed version named in the facts or apply the listed action; never invent commands.");
     if (facts && facts[0])
         fprintf(f, " Use these facts from Sentinel's database; do not invent CVE ids, versions or dates:\n%s", facts);
+    if (g_example[0]) fprintf(f, EXAMPLE_INTRO "%s", g_example);
     fprintf(f, "<|im_end|>\n%s<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", hist, user);
     fclose(f);
     const char *th = getenv("SLM_THREADS");
@@ -3562,6 +3687,8 @@ int main(int argc, char **argv) {
                 fflush(stdout);
                 continue;
             }
+            g_example[0] = '\0';
+            if (llm_on && !fixed && !g_facts[0] && python_wanted(low)) code_example(line);
             if (fixed) snprintf(llm_out, sizeof llm_out, "%s", fixed);
             if (fixed || llm_reply(g_facts, llm_hist, line, llm_out, sizeof llm_out)) {
                 if (!fixed) complete_cve_list(g_facts, llm_out, sizeof llm_out);
