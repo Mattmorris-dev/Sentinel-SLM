@@ -3,7 +3,7 @@
 
   python3 finetune/train_lora.py BASE_DIR DATA_DIR OUT_DIR [--max-minutes M] [--resume STEP] [--init-lora DIR] [--lr LR] [--bf16] [--merge-only]
 --resume continues a stopped run from OUT_DIR/lora at step STEP (the last saved step);
---resume auto reads that step from OUT_DIR/lora/step.txt (saved every 50 steps), or starts fresh.
+--resume auto reads that step from OUT_DIR/lora/step.txt (saved every 25 steps), or starts fresh.
 --init-lora starts a new round from an earlier adapter (e.g. round 1's lora) instead of from scratch.
 --bf16 keeps the frozen base in bfloat16 and runs the maths in it (about 1.6x faster on CPUs with AMX,
 half the memory); the adapter trains in float32 and the final merge is done in float32.
@@ -110,7 +110,7 @@ for s in range(START, steps):
         print(f"step {s+1}/{steps}  loss {run/25:.4f}  {el:.1f} min  (~{el/(s+1-START)*(steps-s-1):.0f} min left)", flush=True); run = 0.0
     if (s + 1) % 200 == 0 or s == steps - 1 or (time.time() - t0) / 60 > max_min:
         print(f"eval loss at step {s+1}: {eval_loss():.4f}", flush=True)
-    if (s + 1) % 50 == 0 or s == steps - 1 or (time.time() - t0) / 60 > max_min:
+    if (s + 1) % 25 == 0 or s == steps - 1 or (time.time() - t0) / 60 > max_min:
         model.save_pretrained(os.path.join(out, "lora"))   # frequent saves: cloud containers can restart
         with open(os.path.join(out, "lora", "step.txt"), "w") as f:
             f.write(str(s + 1))
