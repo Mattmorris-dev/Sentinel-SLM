@@ -445,3 +445,10 @@ maintain it themselves — see **[`PRO.md`](PRO.md)**.
 Released under the [Apache License 2.0](LICENSE) — free to use, modify, and distribute
 (including commercially), with an explicit patent grant. No warranty. Fully
 self-contained and vendor-neutral. (Sentinel Pro is a separate commercial offering.)
+
+**Third-party credits for the fine-tuned chat models** (shipped separately, not in this repo):
+the base models are Qwen2.5-Coder by Alibaba Cloud's Qwen team
+([Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)), fine-tuned by this project. Part of the
+training data is a filtered and reformatted subset of
+[OpenCodeInstruct](https://huggingface.co/datasets/nvidia/OpenCodeInstruct) by NVIDIA, used under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Keep these credits with any copy of the models.

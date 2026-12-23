@@ -3176,16 +3176,63 @@ static void complete_cve_list(const char *facts, char *out, size_t outsz) {
     memcpy(at, add, al);
 }
 
-/* A small model can get stuck repeating one line: cut the reply where that starts. */
+/* A small model can get stuck repeating a line, or a group of up to 4 lines:
+ * cut the reply after the first copy once the group has come up 4 times in a row. */
 static void cut_loop(char *out) {
-    char *prev = NULL; size_t pl = 0; int same = 0;
-    for (char *l = out; *l; ) {
-        size_t n = strcspn(l, "\n");
-        if (n > 3 && n == pl && !memcmp(l, prev, n)) {
-            if (++same == 3) { prev[pl] = '\0'; return; }     /* 4 in a row: keep one */
-        } else { prev = l; pl = n; same = 0; }
-        l += n; if (*l) l++;
+    enum { ML = 512 };
+    char *ls[ML]; size_t ln[ML]; int n = 0;
+    for (char *l = out; *l && n < ML; ) {
+        ls[n] = l; ln[n] = strcspn(l, "\n"); l += ln[n]; if (*l) l++;
+        n++;
     }
+    for (int i = 0; i < n; i++)
+        for (int k = 1; k <= 4 && i + 4 * k <= n; k++) {
+            int same = 1; size_t text = 0;
+            for (int j = 0; j < k; j++) text += ln[i + j];
+            for (int j = i + k; j < i + 4 * k && same; j++)
+                same = ln[j] == ln[j - k] && !memcmp(ls[j], ls[j - k], ln[j]);
+            if (same && text > (size_t)(3 * k)) { ls[i + k - 1][ln[i + k - 1]] = '\0'; return; }
+        }
+}
+
+/* Questions where a wrong detail does harm and the right answer doesn't change:
+ * answer from here, not from the model (it made up ssh options). NULL = ask the model. */
+static const char *fixed_answer(const char *low) {
+    static const char *code[] = { "write ", "script", "function", "regex", "cve-", NULL };
+    for (int i = 0; code[i]; i++) if (strstr(low, code[i])) return NULL;
+    static const char *hit[] = { "failed log", "failed ssh", "login attempt", "login fail", "logins fail", "brute", "attack", "hammer", NULL };
+    if (strstr(low, "ssh"))
+        for (int i = 0; hit[i]; i++) if (strstr(low, hit[i]))
+            return "Someone is guessing SSH passwords. Do these in order:\n"
+                   "1. Check whether anyone got in: `sudo journalctl -u ssh -u sshd | grep Accepted`. If you see a login you don't recognise, "
+                   "take the server off the network and treat it as compromised.\n"
+                   "2. Block the guessers: `sudo apt install fail2ban` (on other systems, install fail2ban and turn on its sshd jail).\n"
+                   "3. Turn off password logins. First make sure you can log in with an SSH key, and keep that session open. Then set "
+                   "`PasswordAuthentication no` and `KbdInteractiveAuthentication no` in /etc/ssh/sshd_config, and run "
+                   "`sudo sshd -t && sudo systemctl reload ssh` (the service is called sshd on some systems). "
+                   "`sudo sshd -T | grep -i passwordauth` should now say no.\n"
+                   "4. In your firewall, allow port 22 only from your own address or VPN.\n"
+                   "To have Sentinel look for the attackers and offer to block them, run `sudo ./sentinel --guard --apply` on that server.";
+    static const char *pre[] = { "what is ", "what's ", "what are ", "explain ", NULL };
+    static const char *zd[] = { "zero-day", "zero day", "0-day", "0day", NULL };
+    for (int i = 0; pre[i]; i++) {
+        if (strncmp(low, pre[i], strlen(pre[i]))) continue;
+        const char *w = low + strlen(pre[i]);
+        if (!strncmp(w, "a ", 2)) w += 2;
+        for (int j = 0; zd[j]; j++) {
+            size_t l = strlen(zd[j]);
+            if (strncmp(w, zd[j], l)) continue;
+            w += l; if (*w == 's') w++;
+            static const char *tail[] = { " vulnerabilit", " exploit", " attack", " bug", " flaw", NULL };
+            for (int t = 0; tail[t]; t++) if (!strncmp(w, tail[t], strlen(tail[t]))) { w += strlen(tail[t]); while (isalpha((unsigned char)*w)) w++; break; }
+            if (w[strspn(w, " ?.!")]) return NULL;         /* "... in Chrome": look it up instead */
+            return "A zero-day is a security flaw that attackers know about before the vendor has a fix, so there is no patch yet. "
+                   "The vendor has had zero days to fix it.\n"
+                   "Until a patch comes out, use any workaround the vendor gives, turn off or restrict the affected feature, keep it off "
+                   "the internet if you can, and watch for signs of attack. Install the patch as soon as it's released.";
+        }
+    }
+    return NULL;
 }
 
 static int llm_reply(const char *facts, const char *hist, const char *user, char *out, size_t outsz) {
@@ -3451,6 +3498,7 @@ int main(int argc, char **argv) {
             low[i] = '\0';
             g_facts_len = 0; g_facts[0] = '\0'; g_facts_on = 1; g_decode_benign = 0;
             int decoded = 0;
+            const char *fixed = NULL;
             if (decode_wanted(line, low)) {
                 static char rep[8192];
                 decode_report(line, strlen(line), rep, sizeof rep);
@@ -3470,6 +3518,8 @@ int main(int argc, char **argv) {
                     g_facts_on = 0;
                     continue;
                 }
+            } else if ((fixed = fixed_answer(low)) && !guard_wanted(low)) {
+                /* no lookup needed */
             } else if (guard_wanted(low)) {
                 static char rep[16384];
                 guard_scan(rep, sizeof rep);
@@ -3512,8 +3562,9 @@ int main(int argc, char **argv) {
                 fflush(stdout);
                 continue;
             }
-            if (llm_reply(g_facts, llm_hist, line, llm_out, sizeof llm_out)) {
-                complete_cve_list(g_facts, llm_out, sizeof llm_out);
+            if (fixed) snprintf(llm_out, sizeof llm_out, "%s", fixed);
+            if (fixed || llm_reply(g_facts, llm_hist, line, llm_out, sizeof llm_out)) {
+                if (!fixed) complete_cve_list(g_facts, llm_out, sizeof llm_out);
                 if (decoded) decode_check_reply(llm_out, sizeof llm_out);
                 printf("Sentinel: %s\n", llm_out);
                 fflush(stdout);
