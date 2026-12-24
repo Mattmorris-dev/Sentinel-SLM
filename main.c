@@ -3362,6 +3362,30 @@ static int code_example(const char *user) {
 #define EXAMPLE_INTRO " Here is a tested solution to a similar problem. Reuse what fits, but follow the user's request exactly, " \
                       "including the function name, arguments and return value:\n"
 
+/* IBM Granite models mark turns differently from Qwen (ChatML). Told apart by the file name. */
+static int granite_model(const char *path) {
+    const char *b = strrchr(path, '/');
+    for (b = b ? b + 1 : path; *b; b++) if (!strncasecmp(b, "granite", 7)) return 1;
+    return 0;
+}
+
+/* Rewrite a ChatML prompt file with Granite's markers. */
+static int granite_prompt(const char *path) {
+    static char in[32768];
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(in, 1, sizeof in - 1, f); fclose(f); in[n] = '\0';
+    if (!(f = fopen(path, "wb"))) return 0;
+    for (char *p = in; *p; ) {
+        size_t r;
+        if (!strncmp(p, "<|im_start|>", 12) && p[12 + (r = strcspn(p + 12, "\n"))]) {
+            fprintf(f, "<|start_of_role|>%.*s<|end_of_role|>", (int)r, p + 12); p += 12 + r + 1;
+        } else if (!strncmp(p, "<|im_end|>", 10)) { fputs("<|end_of_text|>", f); p += 10; }
+        else fputc(*p++, f);
+    }
+    return fclose(f) == 0;
+}
+
 static int llm_reply(const char *facts, const char *hist, const char *user, char *out, size_t outsz) {
     const char *tfm = getenv("SLM_TFM");             /* built-in engine: no llama.cpp needed */
     if (tfm && tfm[0]) {
@@ -3389,6 +3413,7 @@ static int llm_reply(const char *facts, const char *hist, const char *user, char
     if (g_example[0]) fprintf(f, EXAMPLE_INTRO "%s", g_example);
     fprintf(f, "<|im_end|>\n%s<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", hist, user);
     fclose(f);
+    if (granite_model(model) && !granite_prompt(path)) { unlink(path); return 0; }
     const char *th = getenv("SLM_THREADS");
     char cmd[1024];
     const char *tp = getenv("SLM_TEMP"), *rp = getenv("SLM_REPEAT");   /* greedy, no repeat penalty: code repeats tokens legitimately (bench: code 61% -> 92%) */
