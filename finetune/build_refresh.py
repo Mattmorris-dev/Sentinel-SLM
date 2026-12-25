@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """build_refresh.py — a short refresher round: grounded answers from an earlier round plus some recent code tasks.
 
-  python3 finetune/build_refresh.py EARLIER_train.jsonl CODE_train.jsonl OUT_DIR [N_FACTS] [N_CODE]
+  python3 finetune/build_refresh.py EARLIER_train.jsonl CODE_train.jsonl OUT_DIR [N_FACTS] [N_CODE] [SEED]
 
 Used after a long code round, when the model still knows its facts but has drifted from the answer style
 (for example dropping the leading "Yes."/"No." on "Is CVE-X being exploited?"). Every yes/no exploited
@@ -13,7 +13,7 @@ import json, os, random, sys
 old, code, out = sys.argv[1:4]
 N_FACTS = int(sys.argv[4]) if len(sys.argv) > 4 else 500
 N_CODE = int(sys.argv[5]) if len(sys.argv) > 5 else 300
-R = random.Random(18)
+R = random.Random(int(sys.argv[6]) if len(sys.argv) > 6 else 18)
 
 
 def is_code(r):
